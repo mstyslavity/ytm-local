@@ -22,10 +22,16 @@ Stream ad-free across sources, export tracks and playlists into standard **VLC-c
   - Cascade fetcher: local `.lrc` sidecar → embedded audio tags → SQLite cache → LRCLIB → YouTube Music `TimedLyrics`.
   - Click any lyric line to seek; live offset nudge (`±0.1s` / `±0.5s`) bakes shifted `[mm:ss.xx]` timestamps straight into `.lrc` + embedded tags for VLC.
   - `Space`-bar **Tap-to-Sync** mode to timestamp plain lyrics in real time.
-- **Web Audio EQ & FX Studio**:
+- **Artist Info, Track Descriptions, Dataset Notes & Audio Cutter**:
+  - **Artist Info** & **Track / Dataset** tabs fetch artist bios/photos (YTM, Spotify) and release/track descriptions (YouTube, SoundCloud, Bandcamp, Spotify), falling back cleanly when a source provides none.
+  - Annotate local audio tracks with custom descriptions & style tags exported to `.txt` sidecars and `dataset.jsonl` (ready for audio-generation training datasets), plus an interactive **Audio Clip Slicer** (`Start`/`End` capture, `±0.5s` nudge, preview, lossless or frame-exact `ffmpeg` cut).
+- **Web Audio EQ, Glue Compressor & Limiter Studio**:
   - Live 44-bar spectrum visualizer (`AnalyserNode`).
-  - 10-band Graphic EQ (`32Hz–16kHz`) with presets (`Flat`, `Hans Zimmer / Cinema`, `Bass Boost`, `Vocal Clarity`, `Electronic`, `Late Night`).
-  - Preamp gain, Night Compressor (`DynamicsCompressorNode`), stereo balance, playback speed (`0.5x–2.0x`), sleep timer, and macOS/browser MediaSession controls.
+  - 10-band Graphic EQ (`32Hz–16kHz`) with **Per-Band** and **Smooth (Bell)** linked-band adjustment modes, built-in presets, plus **custom saved preset slots**.
+  - **Glue Bus Compressor** (Threshold, Ratio, Knee, Attack, Release, Makeup Gain) + **Brickwall Master Limiter** (Ceiling) with a live transfer-curve and Gain Reduction (`GR`) meter canvas.
+  - Preamp gain, stereo balance, playback speed (`0.5x–2.0x`), sleep timer, and macOS/browser MediaSession controls.
+- **Optional Local Transcription (`whisper.cpp` / `mlx-audio`)**:
+  - Transcribe tracks locally to synced `.lrc` or plain text and send straight to Lyrics/Tap-Sync or Dataset Notes. *(Requires local model download and dedicated RAM / Apple Unified Memory.)*
 
 ## Screenshots
 

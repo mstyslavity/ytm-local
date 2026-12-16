@@ -16,7 +16,16 @@ from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import config, db, lyrics_service, media_tags, sources_service, ytm_service
+from . import (
+    config,
+    db,
+    info_dataset_service,
+    lyrics_service,
+    media_tags,
+    sources_service,
+    transcribe_service,
+    ytm_service,
+)
 
 _STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 _DOWNLOAD_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2)
@@ -35,6 +44,7 @@ app = FastAPI(title="YTM Local Player", version="0.2.0", lifespan=lifespan)
 
 class SettingsPatch(BaseModel):
     download_dir: str | None = None
+    dataset_dir: str | None = None
     extra_local_dirs: list[str] | None = None
     audio_format: str | None = None
     audio_quality: str | None = None
@@ -98,6 +108,45 @@ class UpdatePlaylistRequest(BaseModel):
 
 class AppendPlaylistTracksRequest(BaseModel):
     tracks: list[dict[str, Any]]
+
+
+class DatasetNoteRequest(BaseModel):
+    local_path: str
+    description: str
+    tags: str = ""
+    mode: str = "both"
+    output_dir: str = ""
+    title: str = ""
+    artist: str = ""
+    album: str = ""
+    duration_sec: float = 0.0
+
+
+class AudioCutRequest(BaseModel):
+    local_path: str
+    start_sec: float
+    end_sec: float
+    output_dir: str = ""
+    reencode: bool = False
+    description: str = ""
+    tags: str = ""
+    note_mode: str = "both"
+
+
+class TranscribeModelDownloadRequest(BaseModel):
+    model_key: str
+
+
+class TranscribeRequest(BaseModel):
+    track_id: str = ""
+    video_id: str = ""
+    source_url: str = ""
+    source_kind: str = ""
+    match_query: str = ""
+    duration_sec: float = 0.0
+    engine: str = "whisper_cpp"
+    model_path_or_id: str = ""
+    language: str = "auto"
 
 
 @app.get("/api/health")
@@ -639,6 +688,105 @@ def save_lyrics(req: SaveLyricsRequest) -> dict[str, Any]:
         "source": req.source,
         "saved_lrc_path": saved_lrc_path,
     }
+
+
+@app.get("/api/track_info")
+def track_info(
+    track_id: str = Query(""),
+    video_id: str = Query(""),
+    source_url: str = Query(""),
+    source_kind: str = Query(""),
+    title: str = Query(""),
+    artist: str = Query(""),
+    album: str = Query(""),
+) -> dict[str, Any]:
+    return info_dataset_service.fetch_track_and_artist_info(
+        track_id=track_id,
+        video_id=video_id,
+        source_url=source_url,
+        source_kind=source_kind,
+        title=title,
+        artist=artist,
+        album=album,
+    )
+
+
+@app.post("/api/dataset/note")
+def save_dataset_note(req: DatasetNoteRequest) -> dict[str, Any]:
+    try:
+        return info_dataset_service.save_dataset_note(
+            local_path=req.local_path,
+            description=req.description,
+            tags=req.tags,
+            mode=req.mode,
+            output_dir=req.output_dir,
+            title=req.title,
+            artist=req.artist,
+            album=req.album,
+            duration_sec=req.duration_sec,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/local/cut")
+def cut_local_audio(req: AudioCutRequest) -> dict[str, Any]:
+    try:
+        return info_dataset_service.cut_audio_clip(
+            local_path=req.local_path,
+            start_sec=req.start_sec,
+            end_sec=req.end_sec,
+            output_dir=req.output_dir,
+            reencode=req.reencode,
+            description=req.description,
+            tags=req.tags,
+            note_mode=req.note_mode,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/transcribe/status")
+def transcribe_status() -> dict[str, Any]:
+    return transcribe_service.get_transcribe_status()
+
+
+@app.post("/api/transcribe/download_model")
+def transcribe_download_model(req: TranscribeModelDownloadRequest) -> dict[str, Any]:
+    try:
+        return transcribe_service.download_whisper_model(req.model_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Model download failed: {exc}") from exc
+
+
+@app.post("/api/transcribe")
+def transcribe_track(req: TranscribeRequest) -> dict[str, Any]:
+    try:
+        return transcribe_service.transcribe_audio(
+            track_id=req.track_id,
+            video_id=req.video_id,
+            source_url=req.source_url,
+            source_kind=req.source_kind,
+            match_query=req.match_query,
+            duration_sec=req.duration_sec,
+            engine=req.engine,
+            model_path_or_id=req.model_path_or_id,
+            language=req.language,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
 
 
 @app.get("/")

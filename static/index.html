@@ -175,6 +175,10 @@
               <input id="set-download-dir" type="text" required />
             </label>
             <label>
+              <span>Dataset / Clips Folder (for .jsonl &amp; .txt notes)</span>
+              <input id="set-dataset-dir" type="text" required />
+            </label>
+            <label>
               <span>Extra Local Folders (one path per line)</span>
               <textarea id="set-extra-dirs" rows="3" placeholder="~/Music/Albums"></textarea>
             </label>
@@ -251,6 +255,11 @@
         <button class="tab-btn" data-ltab="edit">Tap-Sync</button>
         <button class="tab-btn" data-ltab="fx">Audio FX</button>
       </div>
+      <div class="tabs tabs-sub">
+        <button class="tab-btn" data-ltab="artist">Artist Info</button>
+        <button class="tab-btn" data-ltab="track">Track / Dataset</button>
+        <button class="tab-btn" data-ltab="transcribe">Transcribe</button>
+      </div>
 
       <!-- Synced Lyrics Display -->
       <div id="ltab-view" class="ltab active">
@@ -288,24 +297,33 @@
         </div>
       </div>
 
-      <!-- Live Web Audio EQ & FX Studio -->
+      <!-- Live Web Audio EQ, Glue Compressor & Limiter Studio -->
       <div id="ltab-fx" class="ltab">
-        <canvas id="fx-spectrum" class="fx-spectrum" width="330" height="72"></canvas>
+        <canvas id="fx-spectrum" class="fx-spectrum" width="330" height="64"></canvas>
 
         <div class="row-gap space-between">
           <label class="checkbox-row small">
             <input id="fx-eq-on" type="checkbox" checked />
-            <span>10-Band EQ Active</span>
+            <span>10-Band EQ</span>
           </label>
-          <select id="fx-preset" class="small">
-            <option value="flat">Flat</option>
-            <option value="cinema">Hans Zimmer / Cinema</option>
-            <option value="bass">Bass Boost</option>
-            <option value="vocal">Vocal Clarity</option>
-            <option value="electronic">Electronic</option>
-            <option value="night">Late Night</option>
-            <option value="custom">Custom</option>
+          <button id="fx-smooth-btn" class="btn small" title="Proportional bell adjustment across neighboring bands">Mode: Per-Band</button>
+        </div>
+
+        <div class="row-gap">
+          <select id="fx-preset" class="small" style="flex:1">
+            <optgroup label="Built-in Presets">
+              <option value="flat">Flat</option>
+              <option value="cinema">Hans Zimmer / Cinema</option>
+              <option value="bass">Bass Boost</option>
+              <option value="vocal">Vocal Clarity</option>
+              <option value="electronic">Electronic</option>
+              <option value="night">Late Night</option>
+              <option value="custom">Custom</option>
+            </optgroup>
+            <optgroup id="fx-custom-group" label="Saved Slots"></optgroup>
           </select>
+          <button id="fx-save-preset" class="btn small primary">Save</button>
+          <button id="fx-del-preset" class="btn small danger hidden">Del</button>
         </div>
 
         <div id="fx-eq-bands" class="eq-grid"></div>
@@ -323,11 +341,56 @@
             <span>Speed (<strong id="fx-speed-val">1.00x</strong>)</span>
             <input id="fx-speed" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
           </label>
-          <div class="row-gap space-between">
-            <label class="checkbox-row small">
-              <input id="fx-comp" type="checkbox" />
-              <span>Night Compressor</span>
+
+          <div class="fx-box">
+            <div class="row-gap space-between">
+              <strong class="small">Dynamics: Glue Comp &amp; Master Limiter</strong>
+              <span id="fx-gr-readout" class="small" style="color:var(--accent)">GR: 0.0 dB</span>
+            </div>
+            <canvas id="fx-comp-canvas" class="fx-comp-canvas" width="330" height="82"></canvas>
+            <div class="row-gap space-between">
+              <label class="checkbox-row small">
+                <input id="fx-comp" type="checkbox" />
+                <span>Glue Compressor</span>
+              </label>
+              <label class="checkbox-row small">
+                <input id="fx-limiter" type="checkbox" checked />
+                <span>Brickwall Limiter</span>
+              </label>
+            </div>
+            <div class="two-col">
+              <label class="fx-row">
+                <span>Thresh (<strong id="fx-cthr-val">-18 dB</strong>)</span>
+                <input id="fx-cthr" type="range" min="-40" max="0" step="1" value="-18" />
+              </label>
+              <label class="fx-row">
+                <span>Ratio (<strong id="fx-crat-val">3.0:1</strong>)</span>
+                <input id="fx-crat" type="range" min="1.5" max="12" step="0.5" value="3" />
+              </label>
+              <label class="fx-row">
+                <span>Knee (<strong id="fx-cknee-val">12 dB</strong>)</span>
+                <input id="fx-cknee" type="range" min="0" max="30" step="1" value="12" />
+              </label>
+              <label class="fx-row">
+                <span>Makeup (<strong id="fx-cmake-val">+2.0 dB</strong>)</span>
+                <input id="fx-cmake" type="range" min="0" max="12" step="0.5" value="2" />
+              </label>
+              <label class="fx-row">
+                <span>Attack (<strong id="fx-catk-val">10 ms</strong>)</span>
+                <input id="fx-catk" type="range" min="1" max="100" step="1" value="10" />
+              </label>
+              <label class="fx-row">
+                <span>Release (<strong id="fx-crel-val">180 ms</strong>)</span>
+                <input id="fx-crel" type="range" min="40" max="800" step="10" value="180" />
+              </label>
+            </div>
+            <label class="fx-row">
+              <span>Limiter Ceiling (<strong id="fx-lceil-val">-0.5 dB</strong>)</span>
+              <input id="fx-lceil" type="range" min="-3.0" max="-0.1" step="0.1" value="-0.5" />
             </label>
+          </div>
+
+          <div class="row-gap space-between">
             <label class="row-gap small">
               <span class="muted">Sleep:</span>
               <select id="fx-sleep">
@@ -338,8 +401,119 @@
                 <option value="60">60 min</option>
               </select>
             </label>
+            <span id="fx-sleep-status" class="small muted"></span>
           </div>
-          <div id="fx-sleep-status" class="small muted"></div>
+        </div>
+      </div>
+
+      <!-- Artist Info Tab -->
+      <div id="ltab-artist" class="ltab">
+        <div id="artist-info-body" class="info-card">
+          <div class="empty-hint">Play a track to fetch artist bio &amp; photo.</div>
+        </div>
+      </div>
+
+      <!-- Track / Release Info + Dataset Notes + Audio Cutter -->
+      <div id="ltab-track" class="ltab">
+        <div id="track-info-body" class="info-card">
+          <div class="empty-hint">Play a track to view release details.</div>
+        </div>
+
+        <div id="dataset-box" class="fx-box hidden">
+          <strong class="small">Local Dataset Notes &amp; Audio Cutter</strong>
+          <label class="fx-row">
+            <span>Description / Music-Gen Prompt Caption</span>
+            <textarea id="ds-desc" rows="3" placeholder="e.g. Fast raw d-beat punk track, distorted guitars, aggressive shouted vocals..."></textarea>
+          </label>
+          <label class="fx-row">
+            <span>Tags / Style</span>
+            <input id="ds-tags" type="text" placeholder="punk, d-beat, 180bpm, distorted" />
+          </label>
+          <div class="row-gap space-between">
+            <select id="ds-mode" class="small">
+              <option value="both">Save .txt + dataset.jsonl</option>
+              <option value="jsonl">Save dataset.jsonl only</option>
+              <option value="txt">Save .txt sidecar only</option>
+            </select>
+            <button id="ds-save-btn" class="btn small primary">Save Note</button>
+          </div>
+
+          <div class="cut-box">
+            <div class="small muted">Audio Clip Slicer (lossless cut or re-encode)</div>
+            <div class="two-col">
+              <div class="fx-row">
+                <span>Start (s)</span>
+                <div class="row-gap">
+                  <input id="cut-start" type="number" step="0.1" min="0" value="0.0" style="width:74px" />
+                  <button id="cut-set-start" class="btn small">Cur</button>
+                </div>
+                <div class="row-gap">
+                  <button class="btn small cut-nudge" data-target="start" data-delta="-0.5">-0.5</button>
+                  <button class="btn small cut-nudge" data-target="start" data-delta="0.5">+0.5</button>
+                </div>
+              </div>
+              <div class="fx-row">
+                <span>End (s)</span>
+                <div class="row-gap">
+                  <input id="cut-end" type="number" step="0.1" min="0" value="10.0" style="width:74px" />
+                  <button id="cut-set-end" class="btn small">Cur</button>
+                </div>
+                <div class="row-gap">
+                  <button class="btn small cut-nudge" data-target="end" data-delta="-0.5">-0.5</button>
+                  <button class="btn small cut-nudge" data-target="end" data-delta="0.5">+0.5</button>
+                </div>
+              </div>
+            </div>
+            <label class="checkbox-row small">
+              <input id="cut-reencode" type="checkbox" />
+              <span>Frame-exact re-encode (uncheck for lossless copy)</span>
+            </label>
+            <div class="row-gap space-between">
+              <button id="cut-preview-btn" class="btn small">Preview Slice</button>
+              <button id="cut-save-btn" class="btn small accent">Cut &amp; Save Clip</button>
+            </div>
+            <div id="ds-status" class="small muted"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Local Transcription Tab (whisper.cpp / mlx_audio) -->
+      <div id="ltab-transcribe" class="ltab">
+        <div class="disclaimer-box small">
+          <strong>Local Only:</strong> Requires local model download (~75 MB &ndash; 1.6 GB) and dedicated RAM / Apple Unified Memory (VRAM). Runs locally on your hardware with zero cloud APIs.
+        </div>
+        <div class="two-col">
+          <label class="fx-row">
+            <span>Engine</span>
+            <select id="tr-engine" class="small">
+              <option value="whisper_cpp">whisper.cpp (Metal)</option>
+              <option value="mlx_audio">mlx-audio (Apple MLX)</option>
+            </select>
+          </label>
+          <label class="fx-row">
+            <span>Language</span>
+            <input id="tr-lang" type="text" value="auto" placeholder="auto, en, uk..." />
+          </label>
+        </div>
+        <label class="fx-row">
+          <span>Model (.bin path or MLX repo ID)</span>
+          <select id="tr-model-select" class="small"></select>
+        </label>
+        <div class="row-gap">
+          <select id="tr-dl-key" class="small" style="flex:1">
+            <option value="tiny.en">ggml-tiny.en (~75 MB)</option>
+            <option value="base" selected>ggml-base (~142 MB)</option>
+            <option value="small">ggml-small (~466 MB)</option>
+            <option value="large-v3-turbo">ggml-large-v3-turbo (~1.6 GB)</option>
+          </select>
+          <button id="tr-dl-btn" class="btn small">Download Model</button>
+        </div>
+        <button id="tr-run-btn" class="btn primary small">Transcribe Current Track</button>
+        <div id="tr-status" class="small muted"></div>
+        <textarea id="tr-output" class="lyr-editor" placeholder="Transcription output (LRC / plain text) appears here..."></textarea>
+        <div class="row-gap space-between">
+          <button id="tr-to-lyrics" class="btn small">Send to Lyrics/Tap-Sync</button>
+          <button id="tr-to-dataset" class="btn small accent">Send to Dataset Note</button>
         </div>
       </div>
     </aside>

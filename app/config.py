@@ -11,6 +11,7 @@ DB_PATH = DATA_DIR / "library.db"
 SETTINGS_PATH = DATA_DIR / "settings.json"
 AUTH_HEADERS_PATH = DATA_DIR / "headers_auth.json"
 STREAM_CACHE_DIR = DATA_DIR / "stream_cache"
+MODELS_DIR = DATA_DIR / "models"
 DEFAULT_DOWNLOAD_DIR = Path.home() / "Music" / "YTM_Library"
 
 SUPPORTED_FORMATS = ("m4a", "mp3", "opus", "flac")
@@ -19,6 +20,7 @@ LOCAL_AUDIO_EXTS = {".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav", ".aac"}
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "download_dir": str(DEFAULT_DOWNLOAD_DIR),
+    "dataset_dir": str(DEFAULT_DOWNLOAD_DIR),
     "extra_local_dirs": [],
     "audio_format": "m4a",
     "audio_quality": "256k",
@@ -29,9 +31,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 
 def ensure_dirs() -> None:
-    """Create application data, stream cache, and default download directories if missing."""
+    """Create application data, stream cache, model, and default download directories if missing."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     STREAM_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
     DEFAULT_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
@@ -67,6 +70,8 @@ def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
         if k == "audio_quality" and v not in SUPPORTED_QUALITIES:
             raise ValueError(f"Unsupported quality: {v}")
         if k == "download_dir":
+            v = str(Path(str(v)).expanduser())
+        if k == "dataset_dir":
             v = str(Path(str(v)).expanduser())
         if k == "extra_local_dirs":
             v = [str(Path(str(p)).expanduser()) for p in (v or []) if str(p).strip()]

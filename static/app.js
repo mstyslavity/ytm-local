@@ -35,14 +35,26 @@ const state = {
   savedPlaylists: [],
   openSavedPlaylist: null,
   pendingPlaylistTrack: null,
+  trackInfo: null,
+  slicePreviewEnd: null,
+  customSlots: {},
   fx: {
     eqOn: true,
+    smoothMode: false,
     preset: "flat",
     gains: [...EQ_PRESETS.flat],
     preampDb: 0,
     pan: 0,
     speed: 1.0,
     compressor: false,
+    compThresh: -18,
+    compRatio: 3,
+    compKnee: 12,
+    compAttackMs: 10,
+    compReleaseMs: 180,
+    compMakeupDb: 2,
+    limiterOn: true,
+    limiterCeiling: -0.5,
     sleepHandle: null,
     sleepUntil: 0,
   },
@@ -124,6 +136,21 @@ function sourceLabel(kind) {
   return map[kind] || (kind || "AUDIO").toUpperCase();
 }
 
+function syncPlayingHighlight() {
+  const curId = state.currentTrack ? String(state.currentTrack.id || "") : "";
+  document.querySelectorAll(".track-row[data-track-id]").forEach((row) => {
+    const inQueue = row.parentElement && row.parentElement.id === "q-list";
+    if (inQueue) {
+      const idx = Number(row.dataset.queueIdx);
+      const isPlaying = Boolean(state.currentTrack && idx === state.queueIndex);
+      row.classList.toggle("playing", isPlaying);
+    } else {
+      const match = Boolean(curId && row.dataset.trackId === curId);
+      row.classList.toggle("playing", match);
+    }
+  });
+}
+
 function renderTrackList(container, tracks, opts = {}) {
   container.innerHTML = "";
   if (!tracks || !tracks.length) {
@@ -134,8 +161,9 @@ function renderTrackList(container, tracks, opts = {}) {
 
   tracks.forEach((t, idx) => {
     const row = document.createElement("div");
-    const isPlaying = state.currentTrack && state.currentTrack.id === t.id;
-    row.className = `track-row${isPlaying ? " playing" : ""}`;
+    row.className = "track-row";
+    row.dataset.trackId = String(t.id || "");
+    row.dataset.queueIdx = String(idx);
 
     const img = document.createElement("img");
     img.className = "thumb";
@@ -233,6 +261,7 @@ function renderTrackList(container, tracks, opts = {}) {
     row.append(img, main, badges, actions);
     container.appendChild(row);
   });
+  syncPlayingHighlight();
 }
 
 function renderArtistList(container, items) {
@@ -360,7 +389,7 @@ async function loadArtist(id, source = "ytm") {
   }
 }
 
-/* Web Audio API DSP Graph & Spectrum */
+/* Web Audio API DSP Graph, EQ Slots, Glue Compressor, Limiter & Spectrum */
 function initAudioDsp() {
   if (state.audioCtx) return;
   const AudioCtx = window.AudioContext || window.webkitAudioContext;
@@ -378,15 +407,20 @@ function initAudioDsp() {
     return f;
   });
 
-  const compressor = ctx.createDynamicsCompressor();
-  compressor.threshold.value = -24;
-  compressor.knee.value = 18;
-  compressor.ratio.value = 4;
-  compressor.attack.value = 0.005;
-  compressor.release.value = 0.2;
-
+  const glueComp = ctx.createDynamicsCompressor();
   const compBypassGain = ctx.createGain();
   const compActiveGain = ctx.createGain();
+  const makeupGain = ctx.createGain();
+
+  const limiter = ctx.createDynamicsCompressor();
+  limiter.knee.value = 0;
+  limiter.ratio.value = 20;
+  limiter.attack.value = 0.001;
+  limiter.release.value = 0.05;
+  const limBypassGain = ctx.createGain();
+  const limActiveGain = ctx.createGain();
+  const postCompSum = ctx.createGain();
+
   const panner = ctx.createStereoPanner();
   const analyser = ctx.createAnalyser();
   analyser.fftSize = 256;
@@ -398,46 +432,146 @@ function initAudioDsp() {
     node = f;
   });
 
-  // Parallel dry vs compressed path for zero-click Night Compressor switching
+  // Glue Compressor stage (dry vs wet+makeup)
   node.connect(compBypassGain);
-  node.connect(compressor);
-  compressor.connect(compActiveGain);
-  compBypassGain.connect(panner);
-  compActiveGain.connect(panner);
+  node.connect(glueComp);
+  glueComp.connect(makeupGain);
+  makeupGain.connect(compActiveGain);
+  compBypassGain.connect(postCompSum);
+  compActiveGain.connect(postCompSum);
+
+  // Brickwall Limiter stage (dry vs wet)
+  postCompSum.connect(limBypassGain);
+  postCompSum.connect(limiter);
+  limiter.connect(limActiveGain);
+  limBypassGain.connect(panner);
+  limActiveGain.connect(panner);
 
   panner.connect(analyser);
   analyser.connect(ctx.destination);
 
   state.audioCtx = ctx;
-  state.dsp = { preamp, filters, compBypassGain, compActiveGain, panner, analyser };
+  state.dsp = {
+    preamp, filters, glueComp, compBypassGain, compActiveGain, makeupGain,
+    limiter, limBypassGain, limActiveGain, panner, analyser,
+  };
   applyFxParams();
   drawSpectrumLoop();
 }
 
 function applyFxParams() {
   if (state.dsp) {
-    const { preamp, filters, compBypassGain, compActiveGain, panner } = state.dsp;
+    const {
+      preamp, filters, glueComp, compBypassGain, compActiveGain, makeupGain,
+      limiter, limBypassGain, limActiveGain, panner,
+    } = state.dsp;
     preamp.gain.value = Math.pow(10, state.fx.preampDb / 20);
     filters.forEach((f, i) => {
       f.gain.value = state.fx.eqOn ? state.fx.gains[i] : 0;
     });
+    glueComp.threshold.value = state.fx.compThresh;
+    glueComp.ratio.value = state.fx.compRatio;
+    glueComp.knee.value = state.fx.compKnee;
+    glueComp.attack.value = state.fx.compAttackMs / 1000;
+    glueComp.release.value = state.fx.compReleaseMs / 1000;
+    makeupGain.gain.value = Math.pow(10, state.fx.compMakeupDb / 20);
     compActiveGain.gain.value = state.fx.compressor ? 1 : 0;
     compBypassGain.gain.value = state.fx.compressor ? 0 : 1;
+
+    limiter.threshold.value = state.fx.limiterCeiling;
+    limActiveGain.gain.value = state.fx.limiterOn ? 1 : 0;
+    limBypassGain.gain.value = state.fx.limiterOn ? 0 : 1;
+
     panner.pan.value = state.fx.pan;
   }
   audio.playbackRate = state.fx.speed;
-  localStorage.setItem("ytm_local_fx", JSON.stringify({
-    eqOn: state.fx.eqOn,
-    preset: state.fx.preset,
-    gains: state.fx.gains,
-    preampDb: state.fx.preampDb,
-    pan: state.fx.pan,
-    speed: state.fx.speed,
-    compressor: state.fx.compressor,
-  }));
+  drawDynamicsCurve(0);
+  try {
+    localStorage.setItem("ytm_local_fx", JSON.stringify({
+      eqOn: state.fx.eqOn,
+      smoothMode: state.fx.smoothMode,
+      preset: state.fx.preset,
+      gains: state.fx.gains,
+      preampDb: state.fx.preampDb,
+      pan: state.fx.pan,
+      speed: state.fx.speed,
+      compressor: state.fx.compressor,
+      compThresh: state.fx.compThresh,
+      compRatio: state.fx.compRatio,
+      compKnee: state.fx.compKnee,
+      compAttackMs: state.fx.compAttackMs,
+      compReleaseMs: state.fx.compReleaseMs,
+      compMakeupDb: state.fx.compMakeupDb,
+      limiterOn: state.fx.limiterOn,
+      limiterCeiling: state.fx.limiterCeiling,
+    }));
+  } catch {}
+}
+
+function loadCustomSlots() {
+  try {
+    state.customSlots = JSON.parse(localStorage.getItem("ytm_local_eq_slots") || "{}") || {};
+  } catch {
+    state.customSlots = {};
+  }
+}
+
+function saveCustomSlots() {
+  localStorage.setItem("ytm_local_eq_slots", JSON.stringify(state.customSlots));
+}
+
+function refreshPresetDropdown() {
+  const grp = el("fx-custom-group");
+  grp.innerHTML = "";
+  Object.keys(state.customSlots).sort().forEach((name) => {
+    const opt = document.createElement("option");
+    opt.value = `slot:${name}`;
+    opt.textContent = name;
+    grp.appendChild(opt);
+  });
+  el("fx-preset").value = state.fx.preset;
+  el("fx-del-preset").classList.toggle("hidden", !String(state.fx.preset).startsWith("slot:"));
+}
+
+function syncEqSlidersToState() {
+  const sliders = el("fx-eq-bands").querySelectorAll("input[type='range']");
+  const labels = el("fx-eq-bands").querySelectorAll(".eq-db");
+  sliders.forEach((s, i) => {
+    s.value = String(state.fx.gains[i]);
+    labels[i].textContent = `${state.fx.gains[i] >= 0 ? "+" : ""}${state.fx.gains[i]}`;
+  });
+}
+
+function syncFxControlsToState() {
+  el("fx-eq-on").checked = state.fx.eqOn;
+  el("fx-smooth-btn").textContent = state.fx.smoothMode ? "Mode: Smooth (Bell)" : "Mode: Per-Band";
+  el("fx-smooth-btn").classList.toggle("accent", state.fx.smoothMode);
+  el("fx-preamp").value = String(state.fx.preampDb);
+  el("fx-preamp-val").textContent = `${state.fx.preampDb} dB`;
+  el("fx-pan").value = String(state.fx.pan);
+  el("fx-pan-val").textContent = Math.abs(state.fx.pan) < 0.01 ? "Center" : state.fx.pan.toFixed(2);
+  el("fx-speed").value = String(state.fx.speed);
+  el("fx-speed-val").textContent = `${state.fx.speed.toFixed(2)}x`;
+  el("fx-comp").checked = state.fx.compressor;
+  el("fx-limiter").checked = state.fx.limiterOn;
+  el("fx-cthr").value = String(state.fx.compThresh);
+  el("fx-cthr-val").textContent = `${state.fx.compThresh} dB`;
+  el("fx-crat").value = String(state.fx.compRatio);
+  el("fx-crat-val").textContent = `${state.fx.compRatio.toFixed(1)}:1`;
+  el("fx-cknee").value = String(state.fx.compKnee);
+  el("fx-cknee-val").textContent = `${state.fx.compKnee} dB`;
+  el("fx-cmake").value = String(state.fx.compMakeupDb);
+  el("fx-cmake-val").textContent = `+${state.fx.compMakeupDb.toFixed(1)} dB`;
+  el("fx-catk").value = String(state.fx.compAttackMs);
+  el("fx-catk-val").textContent = `${state.fx.compAttackMs} ms`;
+  el("fx-crel").value = String(state.fx.compReleaseMs);
+  el("fx-crel-val").textContent = `${state.fx.compReleaseMs} ms`;
+  el("fx-lceil").value = String(state.fx.limiterCeiling);
+  el("fx-lceil-val").textContent = `${state.fx.limiterCeiling.toFixed(1)} dB`;
 }
 
 function buildEqUi() {
+  loadCustomSlots();
   const saved = localStorage.getItem("ytm_local_fx");
   if (saved) {
     try {
@@ -461,11 +595,36 @@ function buildEqUi() {
     slider.max = "12";
     slider.step = "0.5";
     slider.value = String(state.fx.gains[idx]);
+
+    let dragBaseGains = null;
+    let dragStartVal = state.fx.gains[idx];
+    const captureBase = () => {
+      dragBaseGains = [...state.fx.gains];
+      dragStartVal = Number(slider.value);
+    };
+    slider.addEventListener("pointerdown", captureBase);
+    slider.addEventListener("keydown", captureBase);
+    slider.addEventListener("change", () => { dragBaseGains = null; });
+
     slider.oninput = () => {
-      state.fx.gains[idx] = Number(slider.value);
+      const newVal = Number(slider.value);
+      if (state.fx.smoothMode) {
+        const base = dragBaseGains || [...state.fx.gains];
+        const origin = dragBaseGains ? dragStartVal : base[idx];
+        const delta = newVal - origin;
+        for (let k = 0; k < EQ_FREQS.length; k++) {
+          const factor = Math.pow(0.5, Math.abs(k - idx));
+          const raw = base[k] + delta * factor;
+          const clamped = Math.max(-12, Math.min(12, Math.round(raw * 2) / 2));
+          state.fx.gains[k] = clamped;
+        }
+        syncEqSlidersToState();
+      } else {
+        state.fx.gains[idx] = newVal;
+        dbEl.textContent = `${newVal >= 0 ? "+" : ""}${newVal}`;
+      }
       state.fx.preset = "custom";
-      el("fx-preset").value = "custom";
-      dbEl.textContent = `${state.fx.gains[idx] >= 0 ? "+" : ""}${state.fx.gains[idx]}`;
+      refreshPresetDropdown();
       applyFxParams();
     };
 
@@ -477,16 +636,16 @@ function buildEqUi() {
     grid.appendChild(wrap);
   });
 
-  el("fx-eq-on").checked = state.fx.eqOn;
-  el("fx-preset").value = state.fx.preset;
-  el("fx-preamp").value = String(state.fx.preampDb);
-  el("fx-preamp-val").textContent = `${state.fx.preampDb} dB`;
-  el("fx-pan").value = String(state.fx.pan);
-  el("fx-pan-val").textContent = state.fx.pan === 0 ? "Center" : state.fx.pan.toFixed(2);
-  el("fx-speed").value = String(state.fx.speed);
-  el("fx-speed-val").textContent = `${state.fx.speed.toFixed(2)}x`;
-  el("fx-comp").checked = state.fx.compressor;
+  refreshPresetDropdown();
+  syncFxControlsToState();
+  drawDynamicsCurve(0);
 }
+
+el("fx-smooth-btn").onclick = () => {
+  state.fx.smoothMode = !state.fx.smoothMode;
+  syncFxControlsToState();
+  applyFxParams();
+};
 
 el("fx-eq-on").onchange = () => {
   state.fx.eqOn = el("fx-eq-on").checked;
@@ -495,19 +654,63 @@ el("fx-eq-on").onchange = () => {
 
 el("fx-preset").onchange = () => {
   const name = el("fx-preset").value;
-  if (!EQ_PRESETS[name]) return;
-  state.fx.preset = name;
-  state.fx.gains = [...EQ_PRESETS[name]];
-  if (name === "night") {
-    state.fx.compressor = true;
-    el("fx-comp").checked = true;
+  if (name.startsWith("slot:")) {
+    const slotKey = name.slice(5);
+    const slot = state.customSlots[slotKey];
+    if (!slot) return;
+    state.fx.preset = name;
+    state.fx.gains = [...slot.gains];
+    if (typeof slot.preampDb === "number") state.fx.preampDb = slot.preampDb;
+    if (typeof slot.compressor === "boolean") state.fx.compressor = slot.compressor;
+    if (typeof slot.compThresh === "number") state.fx.compThresh = slot.compThresh;
+    if (typeof slot.compRatio === "number") state.fx.compRatio = slot.compRatio;
+    if (typeof slot.compKnee === "number") state.fx.compKnee = slot.compKnee;
+    if (typeof slot.compMakeupDb === "number") state.fx.compMakeupDb = slot.compMakeupDb;
+    if (typeof slot.limiterOn === "boolean") state.fx.limiterOn = slot.limiterOn;
+    if (typeof slot.limiterCeiling === "number") state.fx.limiterCeiling = slot.limiterCeiling;
+  } else if (EQ_PRESETS[name]) {
+    state.fx.preset = name;
+    state.fx.gains = [...EQ_PRESETS[name]];
+    if (name === "night") state.fx.compressor = true;
+  } else {
+    return;
   }
-  const sliders = el("fx-eq-bands").querySelectorAll("input[type='range']");
-  const labels = el("fx-eq-bands").querySelectorAll(".eq-db");
-  sliders.forEach((s, i) => {
-    s.value = String(state.fx.gains[i]);
-    labels[i].textContent = `${state.fx.gains[i] >= 0 ? "+" : ""}${state.fx.gains[i]}`;
-  });
+  syncEqSlidersToState();
+  syncFxControlsToState();
+  refreshPresetDropdown();
+  applyFxParams();
+};
+
+el("fx-save-preset").onclick = () => {
+  const suggested = String(state.fx.preset).startsWith("slot:") ? state.fx.preset.slice(5) : "Punk / Lo-Fi Cut";
+  const name = window.prompt("Save EQ & Dynamics settings into custom slot:", suggested);
+  if (!name || !name.trim()) return;
+  const clean = name.trim();
+  state.customSlots[clean] = {
+    gains: [...state.fx.gains],
+    preampDb: state.fx.preampDb,
+    compressor: state.fx.compressor,
+    compThresh: state.fx.compThresh,
+    compRatio: state.fx.compRatio,
+    compKnee: state.fx.compKnee,
+    compMakeupDb: state.fx.compMakeupDb,
+    limiterOn: state.fx.limiterOn,
+    limiterCeiling: state.fx.limiterCeiling,
+  };
+  saveCustomSlots();
+  state.fx.preset = `slot:${clean}`;
+  refreshPresetDropdown();
+  applyFxParams();
+};
+
+el("fx-del-preset").onclick = () => {
+  if (!String(state.fx.preset).startsWith("slot:")) return;
+  const slotKey = state.fx.preset.slice(5);
+  if (!confirm(`Delete preset slot "${slotKey}"?`)) return;
+  delete state.customSlots[slotKey];
+  saveCustomSlots();
+  state.fx.preset = "custom";
+  refreshPresetDropdown();
   applyFxParams();
 };
 
@@ -529,10 +732,87 @@ el("fx-speed").oninput = () => {
   applyFxParams();
 };
 
-el("fx-comp").onchange = () => {
-  state.fx.compressor = el("fx-comp").checked;
-  applyFxParams();
-};
+el("fx-comp").onchange = () => { state.fx.compressor = el("fx-comp").checked; applyFxParams(); };
+el("fx-limiter").onchange = () => { state.fx.limiterOn = el("fx-limiter").checked; applyFxParams(); };
+el("fx-cthr").oninput = () => { state.fx.compThresh = Number(el("fx-cthr").value); syncFxControlsToState(); applyFxParams(); };
+el("fx-crat").oninput = () => { state.fx.compRatio = Number(el("fx-crat").value); syncFxControlsToState(); applyFxParams(); };
+el("fx-cknee").oninput = () => { state.fx.compKnee = Number(el("fx-cknee").value); syncFxControlsToState(); applyFxParams(); };
+el("fx-cmake").oninput = () => { state.fx.compMakeupDb = Number(el("fx-cmake").value); syncFxControlsToState(); applyFxParams(); };
+el("fx-catk").oninput = () => { state.fx.compAttackMs = Number(el("fx-catk").value); syncFxControlsToState(); applyFxParams(); };
+el("fx-crel").oninput = () => { state.fx.compReleaseMs = Number(el("fx-crel").value); syncFxControlsToState(); applyFxParams(); };
+el("fx-lceil").oninput = () => { state.fx.limiterCeiling = Number(el("fx-lceil").value); syncFxControlsToState(); applyFxParams(); };
+
+function drawDynamicsCurve(grDb) {
+  const canvas = el("fx-comp-canvas");
+  if (!canvas) return;
+  const c2d = canvas.getContext("2d");
+  const w = canvas.width;
+  const h = canvas.height;
+  const meterW = 24;
+  const plotW = w - meterW - 10;
+
+  c2d.clearRect(0, 0, w, h);
+
+  // Grid (-60 to 0 dB)
+  c2d.strokeStyle = "#1c2436";
+  c2d.lineWidth = 1;
+  for (let d = 15; d <= 45; d += 15) {
+    const x = (1 - d / 60) * plotW;
+    const y = (d / 60) * h;
+    c2d.beginPath(); c2d.moveTo(x, 0); c2d.lineTo(x, h); c2d.stroke();
+    c2d.beginPath(); c2d.moveTo(0, y); c2d.lineTo(plotW, y); c2d.stroke();
+  }
+
+  // 1:1 reference diagonal
+  c2d.strokeStyle = "#3b4764";
+  c2d.setLineDash([3, 3]);
+  c2d.beginPath();
+  c2d.moveTo(0, h);
+  c2d.lineTo(plotW, 0);
+  c2d.stroke();
+  c2d.setLineDash([]);
+
+  // Transfer curve
+  c2d.strokeStyle = "#00e5ff";
+  c2d.lineWidth = 2;
+  c2d.beginPath();
+  const T = state.fx.compThresh;
+  const R = state.fx.compRatio;
+  const K = state.fx.compKnee;
+  const makeup = state.fx.compressor ? state.fx.compMakeupDb : 0;
+  for (let px = 0; px <= plotW; px += 2) {
+    const inpDb = -60 + (px / plotW) * 60;
+    let outDb = inpDb;
+    if (state.fx.compressor) {
+      if (K > 0 && 2 * (inpDb - T) > -K && 2 * (inpDb - T) < K) {
+        outDb = inpDb + ((1 / R - 1) * Math.pow(inpDb - T + K / 2, 2)) / (2 * K);
+      } else if (inpDb > T) {
+        outDb = T + (inpDb - T) / R;
+      }
+      outDb += makeup;
+    }
+    if (state.fx.limiterOn && outDb > state.fx.limiterCeiling) {
+      outDb = state.fx.limiterCeiling;
+    }
+    outDb = Math.max(-60, Math.min(0, outDb));
+    const py = (-outDb / 60) * h;
+    if (px === 0) c2d.moveTo(px, py);
+    else c2d.lineTo(px, py);
+  }
+  c2d.stroke();
+
+  // Live GR Meter bar on right
+  const mx = plotW + 8;
+  c2d.fillStyle = "#161d2e";
+  c2d.fillRect(mx, 4, meterW - 4, h - 8);
+  const clampedGr = Math.min(20, Math.max(0, Math.abs(grDb)));
+  const fillH = (clampedGr / 20) * (h - 8);
+  c2d.fillStyle = clampedGr > 8 ? "#f97316" : "#00e5ff";
+  c2d.fillRect(mx, 4, meterW - 4, fillH);
+  c2d.fillStyle = "#94a3b8";
+  c2d.font = "9px sans-serif";
+  c2d.fillText("GR", mx + 3, h - 7);
+}
 
 el("fx-sleep").onchange = () => {
   if (state.fx.sleepHandle) {
@@ -578,6 +858,12 @@ function drawSpectrumLoop() {
       const h = Math.max(2, val * (canvas.height - 6));
       c2d.fillStyle = `rgba(0, 229, 255, ${0.35 + val * 0.65})`;
       c2d.fillRect(i * (bw + gap), canvas.height - h, bw, h);
+    }
+    if (state.dsp) {
+      const gr = (state.fx.compressor ? (state.dsp.glueComp.reduction || 0) : 0)
+        + (state.fx.limiterOn ? (state.dsp.limiter.reduction || 0) : 0);
+      el("fx-gr-readout").textContent = `GR: ${gr.toFixed(1)} dB`;
+      drawDynamicsCurve(gr);
     }
   }
   requestAnimationFrame(tick);
@@ -666,7 +952,11 @@ function renderQueue() {
     },
     onRemove: (i) => {
       state.queue.splice(i, 1);
-      if (state.queueIndex >= state.queue.length) state.queueIndex = state.queue.length - 1;
+      if (i < state.queueIndex) {
+        state.queueIndex -= 1;
+      } else if (i === state.queueIndex) {
+        state.queueIndex = Math.min(state.queueIndex, state.queue.length - 1);
+      }
       persistQueue();
       updateQueueBadge();
       renderQueue();
@@ -907,6 +1197,8 @@ async function startTrack(track) {
   }
 
   state.currentTrack = track;
+  state.slicePreviewEnd = null;
+  syncPlayingHighlight();
   el("np-title").textContent = track.title;
   el("np-artist").textContent = track.artist;
 
@@ -960,6 +1252,7 @@ async function startTrack(track) {
   }
 
   loadLyricsForCurrent(false);
+  loadTrackAndArtistInfo();
 }
 
 function nextTrack() {
@@ -1033,6 +1326,10 @@ audio.addEventListener("timeupdate", () => {
   el("time-dur").textContent = fmtTime(dur);
   if (dur > 0 && !el("seek-bar").matches(":active")) {
     el("seek-bar").value = String(Math.floor((audio.currentTime / dur) * 1000));
+  }
+  if (state.slicePreviewEnd !== null && audio.currentTime >= state.slicePreviewEnd) {
+    audio.pause();
+    state.slicePreviewEnd = null;
   }
   highlightActiveLyric();
 });
@@ -1283,6 +1580,7 @@ setInterval(() => {
 async function loadSettings() {
   const [s, a] = await Promise.all([api("/api/settings"), api("/api/auth/status")]);
   el("set-download-dir").value = s.download_dir || "";
+  el("set-dataset-dir").value = s.dataset_dir || s.download_dir || "";
   el("set-extra-dirs").value = (s.extra_local_dirs || []).join("\n");
   el("set-format").value = s.audio_format || "m4a";
   el("set-quality").value = s.audio_quality || "256k";
@@ -1306,6 +1604,7 @@ el("settings-form").addEventListener("submit", async (e) => {
       method: "POST",
       body: JSON.stringify({
         download_dir: el("set-download-dir").value.trim(),
+        dataset_dir: el("set-dataset-dir").value.trim(),
         extra_local_dirs: extra,
         audio_format: el("set-format").value,
         audio_quality: el("set-quality").value,
@@ -1526,8 +1825,250 @@ window.addEventListener("keydown", (e) => {
   }
 });
 
+/* Artist Info, Track / Dataset Notes, Audio Cutter & Local Transcribe */
+async function loadTrackAndArtistInfo() {
+  const t = state.currentTrack;
+  if (!t) return;
+  el("artist-info-body").innerHTML = `<div class="muted small">Fetching artist info...</div>`;
+  el("track-info-body").innerHTML = `<div class="muted small">Fetching track/album info...</div>`;
+
+  const dsBox = el("dataset-box");
+  if (t.local_path) {
+    dsBox.classList.remove("hidden");
+    el("cut-start").value = "0.0";
+    el("cut-end").value = t.duration_sec ? t.duration_sec.toFixed(1) : "10.0";
+    el("ds-status").textContent = "";
+  } else {
+    dsBox.classList.add("hidden");
+  }
+
+  const qs = new URLSearchParams({
+    track_id: t.id || "",
+    video_id: t.video_id || "",
+    source_url: t.source_url || "",
+    source_kind: t.source_kind || "",
+    title: t.title || "",
+    artist: t.artist || "",
+    album: t.album || "",
+  });
+
+  try {
+    const data = await api(`/api/track_info?${qs.toString()}`);
+    state.trackInfo = data;
+    const ai = data.artist_info || {};
+    const ti = data.track_info || {};
+
+    const aBox = el("artist-info-body");
+    aBox.innerHTML = `
+      <div class="info-hero">
+        <img class="round" src="" alt="" />
+        <div style="min-width:0">
+          <div style="font-weight:700" id="ai-name"></div>
+          <div class="small muted" id="ai-sub"></div>
+        </div>
+      </div>
+      <div class="info-text" id="ai-bio"></div>
+    `;
+    const aImg = aBox.querySelector("img");
+    if (ai.photo_url) aImg.src = ai.photo_url;
+    else aImg.style.display = "none";
+    el("ai-name").textContent = ai.name || t.artist;
+    el("ai-sub").textContent = ai.subtitle || sourceLabel(t.source_kind);
+    el("ai-bio").textContent = ai.bio || "The source provided no information.";
+
+    const tBox = el("track-info-body");
+    tBox.innerHTML = `
+      <div class="info-hero">
+        <img src="" alt="" />
+        <div style="min-width:0">
+          <div style="font-weight:700" id="ti-title"></div>
+          <div class="small muted" id="ti-sub"></div>
+        </div>
+      </div>
+      <div class="info-text" id="ti-desc"></div>
+    `;
+    const tImg = tBox.querySelector("img");
+    const cov = ti.cover_url || trackThumb(t);
+    if (cov) tImg.src = cov;
+    else tImg.style.display = "none";
+    el("ti-title").textContent = ti.title || t.title;
+    el("ti-sub").textContent = [ti.album, ti.release_year].filter(Boolean).join(" • ") || ti.artist || t.artist;
+    el("ti-desc").textContent = ti.description || "The source provided no information.";
+
+    if (t.local_path) {
+      el("ds-desc").value = ti.description || "";
+      el("ds-tags").value = ti.tags || "";
+    }
+  } catch (err) {
+    el("artist-info-body").innerHTML = `<div class="muted small"></div>`;
+    el("artist-info-body").firstElementChild.textContent = `Error: ${err.message}`;
+  }
+}
+
+el("ds-save-btn").onclick = async () => {
+  const t = state.currentTrack;
+  if (!t || !t.local_path) return;
+  el("ds-status").textContent = "Saving dataset note...";
+  try {
+    const res = await api("/api/dataset/note", {
+      method: "POST",
+      body: JSON.stringify({
+        local_path: t.local_path,
+        description: el("ds-desc").value,
+        tags: el("ds-tags").value,
+        mode: el("ds-mode").value,
+        title: t.title,
+        artist: t.artist,
+        album: t.album || "",
+        duration_sec: audio.duration || t.duration_sec || 0,
+      }),
+    });
+    const parts = [res.saved_txt ? ".txt" : "", res.saved_jsonl ? "dataset.jsonl" : ""].filter(Boolean);
+    el("ds-status").textContent = `Saved to ${parts.join(" & ")}!`;
+  } catch (err) {
+    el("ds-status").textContent = `Error: ${err.message}`;
+  }
+};
+
+el("cut-set-start").onclick = () => {
+  el("cut-start").value = (audio.currentTime || 0).toFixed(2);
+};
+el("cut-set-end").onclick = () => {
+  el("cut-end").value = (audio.currentTime || audio.duration || 0).toFixed(2);
+};
+document.querySelectorAll(".cut-nudge").forEach((b) => {
+  b.onclick = () => {
+    const inp = b.dataset.target === "start" ? el("cut-start") : el("cut-end");
+    const next = Math.max(0, Number(inp.value || 0) + Number(b.dataset.delta));
+    inp.value = next.toFixed(2);
+  };
+});
+
+el("cut-preview-btn").onclick = () => {
+  const st = Number(el("cut-start").value || 0);
+  const en = Number(el("cut-end").value || 0);
+  if (en <= st) {
+    el("ds-status").textContent = "End must be greater than Start.";
+    return;
+  }
+  state.slicePreviewEnd = en;
+  audio.currentTime = st;
+  audio.play().catch(() => {});
+};
+
+el("cut-save-btn").onclick = async () => {
+  const t = state.currentTrack;
+  if (!t || !t.local_path) return;
+  el("ds-status").textContent = "Cutting audio clip...";
+  try {
+    const res = await api("/api/local/cut", {
+      method: "POST",
+      body: JSON.stringify({
+        local_path: t.local_path,
+        start_sec: Number(el("cut-start").value || 0),
+        end_sec: Number(el("cut-end").value || 0),
+        reencode: el("cut-reencode").checked,
+        description: el("ds-desc").value,
+        tags: el("ds-tags").value,
+        note_mode: el("ds-mode").value,
+      }),
+    });
+    el("ds-status").textContent = `Clip saved (${res.duration_sec.toFixed(2)}s): ${res.output_path.split("/").pop()}`;
+    loadLocalLibrary();
+  } catch (err) {
+    el("ds-status").textContent = `Cut failed: ${err.message}`;
+  }
+};
+
+/* Local Transcription */
+async function loadTranscribeStatus() {
+  try {
+    const st = await api("/api/transcribe/status");
+    const sel = el("tr-model-select");
+    sel.innerHTML = "";
+    if (st.available_models?.length) {
+      st.available_models.forEach((m) => {
+        const opt = document.createElement("option");
+        opt.value = m.path;
+        opt.textContent = `${m.name} (${m.size})`;
+        sel.appendChild(opt);
+      });
+    } else {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No whisper.cpp model downloaded yet";
+      sel.appendChild(opt);
+    }
+    if (st.mlx_python) {
+      const mopt = document.createElement("option");
+      mopt.value = "mlx-community/whisper-large-v3-turbo";
+      mopt.textContent = "MLX: mlx-community/whisper-large-v3-turbo";
+      sel.appendChild(mopt);
+    }
+  } catch {}
+}
+
+el("tr-dl-btn").onclick = async () => {
+  const key = el("tr-dl-key").value;
+  el("tr-status").textContent = `Downloading ggml-${key}.bin (check model size)...`;
+  try {
+    const res = await api("/api/transcribe/download_model", {
+      method: "POST",
+      body: JSON.stringify({ model_key: key }),
+    });
+    el("tr-status").textContent = `Model ready: ${res.name}`;
+    loadTranscribeStatus();
+  } catch (err) {
+    el("tr-status").textContent = `Download error: ${err.message}`;
+  }
+};
+
+el("tr-run-btn").onclick = async () => {
+  const t = state.currentTrack;
+  if (!t) {
+    el("tr-status").textContent = "Play or select a track first.";
+    return;
+  }
+  el("tr-status").textContent = "Transcribing locally (uses RAM/Metal GPU)...";
+  try {
+    const res = await api("/api/transcribe", {
+      method: "POST",
+      body: JSON.stringify({
+        track_id: t.id || "",
+        video_id: t.video_id || "",
+        source_url: t.source_url || "",
+        source_kind: t.source_kind || "",
+        match_query: t.match_query || `${t.artist} - ${t.title}`,
+        duration_sec: t.duration_sec || 0,
+        engine: el("tr-engine").value,
+        model_path_or_id: el("tr-model-select").value,
+        language: el("tr-lang").value.trim() || "auto",
+      }),
+    });
+    el("tr-output").value = res.lrc_text || res.plain_text || "";
+    el("tr-status").textContent = `Done (${res.engine} / ${res.model}).`;
+  } catch (err) {
+    el("tr-status").textContent = `Transcribe error: ${err.message}`;
+  }
+};
+
+el("tr-to-lyrics").onclick = () => {
+  const txt = el("tr-output").value.trim();
+  if (!txt) return;
+  el("lyr-editor").value = txt;
+  switchStudioTab("edit");
+};
+
+el("tr-to-dataset").onclick = () => {
+  const txt = el("tr-output").value.trim();
+  if (!txt) return;
+  el("ds-desc").value = txt;
+  switchStudioTab("track");
+};
+
 /* Initial Load */
 buildEqUi();
 restoreQueue();
 loadSettings().catch(() => {});
+loadTranscribeStatus();
 refreshDownloads().catch(() => {});
