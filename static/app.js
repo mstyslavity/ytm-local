@@ -1980,10 +1980,57 @@ el("cut-save-btn").onclick = async () => {
   }
 };
 
+/* Resizable Right Studio Panel */
+(function initRightPanelResizer() {
+  const shell = document.querySelector(".app-shell");
+  const handle = el("right-resizer");
+  if (!shell || !handle) return;
+  const saved = Number(localStorage.getItem("ytm_right_w") || 0);
+  if (saved >= 310 && saved <= 820) {
+    shell.style.setProperty("--right-w", `${saved}px`);
+  }
+  let dragging = false;
+  handle.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    dragging = true;
+    handle.classList.add("dragging");
+    document.body.style.userSelect = "none";
+    document.body.style.cursor = "col-resize";
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const width = Math.min(820, Math.max(310, Math.round(window.innerWidth - e.clientX)));
+    shell.style.setProperty("--right-w", `${width}px`);
+    localStorage.setItem("ytm_right_w", String(width));
+  });
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    handle.classList.remove("dragging");
+    document.body.style.userSelect = "";
+    document.body.style.cursor = "";
+  });
+})();
+
 /* Local Transcription + VRAM Allocation + HuggingFace Repo Search */
 let _trStatusCache = null;
 let _hfSearchItems = [];
 let _hfDlPollTimer = null;
+let _hfActiveDlKey = "";
+
+function setDownloadBar(dlJob) {
+  const bar = el("tr-dl-bar");
+  const msg = el("tr-dl-bar-msg");
+  if (!bar || !msg) return;
+  if (dlJob && dlJob.status === "downloading") {
+    _hfActiveDlKey = `${dlJob.repo_id}::${dlJob.filename || ""}`;
+    bar.classList.remove("hidden");
+    msg.textContent = dlJob.message || `Downloading ${dlJob.filename || dlJob.repo_id}...`;
+  } else {
+    _hfActiveDlKey = "";
+    bar.classList.add("hidden");
+  }
+}
 
 function renderVramInfo(vram) {
   if (!vram || !vram.supported) {
@@ -2042,6 +2089,7 @@ async function loadTranscribeStatus(preferModelId = "") {
     renderVramInfo(st.vram);
     updateHfPlaceholder();
     renderLocalModelsForEngine(preferModelId);
+    setDownloadBar(st.download_job);
     if (st.download_job?.status === "downloading") {
       el("tr-status").textContent = st.download_job.message || "Downloading model...";
       startHfDownloadPolling();
@@ -2107,17 +2155,25 @@ function renderHfResults(items) {
     const title = document.createElement("div");
     title.className = "hf-title";
     title.textContent = item.label || item.repo_id;
-    title.title = item.label || item.repo_id;
+    title.title = `${item.repo_id}${item.filename ? " / " + item.filename : ""}\nSize: ${item.size || "?"}\nCreated: ${item.created_at || "?"} | Updated: ${item.last_modified || "?"}`;
     const sub = document.createElement("div");
     sub.className = "hf-sub";
     sub.textContent = item.subtitle || item.repo_id;
     meta.append(title, sub);
 
+    const itemKey = `${item.repo_id}::${item.filename || ""}`;
+    const isDownloadingThis = _hfActiveDlKey && _hfActiveDlKey === itemKey;
     const isInstalled = item.installed || localIds.has(item.repo_id) || localIds.has(item.label);
     const btn = document.createElement("button");
-    btn.className = isInstalled ? "btn small" : "btn small primary";
-    btn.textContent = isInstalled ? "Installed" : "Download";
-    btn.onclick = () => startHfModelDownload(item);
+    if (isDownloadingThis) {
+      btn.className = "btn small danger";
+      btn.textContent = "Stop";
+      btn.onclick = () => stopHfModelDownload();
+    } else {
+      btn.className = isInstalled ? "btn small" : "btn small primary";
+      btn.textContent = isInstalled ? "Installed" : "Download";
+      btn.onclick = () => startHfModelDownload(item);
+    }
     row.append(meta, btn);
     box.appendChild(row);
   });
@@ -2126,9 +2182,10 @@ function renderHfResults(items) {
 async function runHfSearch() {
   const q = el("tr-hf-query").value.trim();
   const engine = el("tr-engine").value;
+  const sort = el("tr-hf-sort").value;
   el("tr-status").textContent = `Searching HuggingFace (${engine === "mlx_audio" ? "MLX / ASR" : "GGML .bin"})...`;
   try {
-    const qs = new URLSearchParams({ q, engine, limit: "18" });
+    const qs = new URLSearchParams({ q, engine, sort, limit: "18" });
     const res = await api(`/api/transcribe/hf_search?${qs.toString()}`);
     _hfSearchItems = res.items || [];
     renderHfResults(_hfSearchItems);
@@ -2139,6 +2196,7 @@ async function runHfSearch() {
 }
 
 el("tr-hf-search-btn").onclick = runHfSearch;
+el("tr-hf-sort").onchange = runHfSearch;
 el("tr-hf-query").onkeydown = (e) => {
   if (e.key === "Enter") {
     e.preventDefault();
@@ -2152,20 +2210,24 @@ function startHfDownloadPolling() {
     try {
       const st = await api("/api/transcribe/download_status");
       el("tr-status").textContent = st.message || st.status;
+      setDownloadBar(st);
       if (st.status === "ready") {
         clearInterval(_hfDlPollTimer);
         _hfDlPollTimer = null;
         await loadTranscribeStatus(st.model_id || "");
         await runHfSearchIfPopulated();
-      } else if (st.status === "error") {
+      } else if (st.status === "error" || st.status === "canceled") {
         clearInterval(_hfDlPollTimer);
         _hfDlPollTimer = null;
+        await loadTranscribeStatus();
+        await runHfSearchIfPopulated();
       }
     } catch {
       clearInterval(_hfDlPollTimer);
       _hfDlPollTimer = null;
+      setDownloadBar(null);
     }
-  }, 1200);
+  }, 1000);
 }
 
 async function runHfSearchIfPopulated() {
@@ -2174,6 +2236,7 @@ async function runHfSearchIfPopulated() {
     const qs = new URLSearchParams({
       q: el("tr-hf-query").value.trim(),
       engine: el("tr-engine").value,
+      sort: el("tr-hf-sort").value,
       limit: "18",
     });
     const res = await api(`/api/transcribe/hf_search?${qs.toString()}`);
@@ -2181,6 +2244,25 @@ async function runHfSearchIfPopulated() {
     renderHfResults(_hfSearchItems);
   } catch {}
 }
+
+async function stopHfModelDownload() {
+  el("tr-status").textContent = "Stopping download and cleaning partial HF cache...";
+  try {
+    const res = await api("/api/transcribe/download_cancel", { method: "POST" });
+    if (_hfDlPollTimer) {
+      clearInterval(_hfDlPollTimer);
+      _hfDlPollTimer = null;
+    }
+    setDownloadBar(res);
+    el("tr-status").textContent = res.message || "Download stopped.";
+    await loadTranscribeStatus();
+    if (_hfSearchItems.length) renderHfResults(_hfSearchItems);
+  } catch (err) {
+    el("tr-status").textContent = `Stop error: ${err.message}`;
+  }
+}
+
+el("tr-hf-stop-btn").onclick = stopHfModelDownload;
 
 async function startHfModelDownload(item) {
   el("tr-status").textContent = `Starting HF download: ${item.filename || item.repo_id}...`;
@@ -2193,6 +2275,8 @@ async function startHfModelDownload(item) {
         filename: item.filename || "",
       }),
     });
+    setDownloadBar(res);
+    if (_hfSearchItems.length) renderHfResults(_hfSearchItems);
     el("tr-status").textContent = res.message || "Downloading...";
     startHfDownloadPolling();
   } catch (err) {

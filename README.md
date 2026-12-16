@@ -33,7 +33,7 @@ Stream ad-free across sources, export tracks and playlists into standard **VLC-c
 - **Optional Local Transcription (`whisper.cpp` / `mlx-audio` + HuggingFace Hub)**:
   - **0. Allocate RAM (macOS Apple Silicon)**: Set or reset wired GPU memory (`sudo sysctl iogpu.wired_limit_mb=...`) right from the Transcribe tab.
   - **1–2. Backend & Per-Backend Local Model Selector**: Switch cleanly between `whisper.cpp` (Metal GGML `.bin`) and `mlx-audio` (Apple MLX cached HF STT models, including unquantized Whisper / `Qwen3-ASR`), with a single dropdown showing only locally downloaded models compatible with the selected backend.
-  - **3. Search HF Repos**: Search HuggingFace Hub by keyword or `owner/repo` directly and download weights into local cache/models with live progress, then send transcripts straight to Lyrics/Tap-Sync or Dataset Notes. *(Requires local model weights and dedicated RAM / Apple Unified Memory.)*
+  - **3. Search HF Repos & Cancelable Downloads**: Search HuggingFace Hub by keyword or `owner/repo` directly with **Size** (largest/smallest), **Date Updated**, **Date Created**, **Most Downloaded**, and **Trending** sorting, full unwrapped model names, draggable studio panel width, and an instant **Stop** button that terminates active HF/GGML downloads and prunes incomplete cache blobs automatically. *(Requires local model weights and dedicated RAM / Apple Unified Memory.)*
 
 ## Screenshots
 

@@ -239,6 +239,7 @@
 
     <!-- Right Panel: Synced Lyrics & Audio FX Studio -->
     <aside id="lyrics-panel" class="lyrics-panel">
+      <div id="right-resizer" class="panel-resizer" title="Drag to resize studio panel"></div>
       <div class="lyrics-header">
         <div>
           <div id="lyr-track-title" class="lyr-title">Studio Panel</div>
@@ -527,6 +528,21 @@
           <div class="row-gap">
             <input id="tr-hf-query" type="text" placeholder="Search HF ggml or paste owner/repo..." style="flex:1;min-width:0" />
             <button id="tr-hf-search-btn" class="btn small">Search</button>
+          </div>
+          <div class="row-gap space-between">
+            <span class="small muted">Sort by</span>
+            <select id="tr-hf-sort" class="small" style="flex:1">
+              <option value="downloads" selected>Most Downloaded</option>
+              <option value="size_desc">Size: Biggest &rarr; Smallest</option>
+              <option value="size_asc">Size: Smallest &rarr; Biggest</option>
+              <option value="last_modified">Date Updated (Newest)</option>
+              <option value="created_at">Date Created (Newest)</option>
+              <option value="trending">Trending</option>
+            </select>
+          </div>
+          <div id="tr-dl-bar" class="hf-dl-bar hidden">
+            <span id="tr-dl-bar-msg" class="small" style="flex:1;min-width:0;word-break:break-word">Downloading...</span>
+            <button id="tr-hf-stop-btn" class="btn small danger">Stop</button>
           </div>
           <div id="tr-hf-results" class="hf-results"></div>
         </div>

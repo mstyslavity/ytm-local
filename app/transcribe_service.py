@@ -6,17 +6,20 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import httpx
 import yt_dlp
-from huggingface_hub import HfApi, hf_hub_url, scan_cache_dir, snapshot_download
+from huggingface_hub import HfApi, hf_hub_url, scan_cache_dir
+from huggingface_hub.constants import HF_HUB_CACHE
 
 from . import config, db, ytm_service
 
@@ -57,12 +60,16 @@ _STT_NAME_RE = re.compile(
 )
 
 _DL_LOCK = threading.Lock()
+_DL_CANCEL_EVENT = threading.Event()
+_DL_PROC: subprocess.Popen[str] | None = None
 _DL_STATE: dict[str, Any] = {
-    "status": "idle",  # idle | downloading | ready | error
+    "status": "idle",  # idle | downloading | ready | canceled | error
     "engine": "",
     "repo_id": "",
     "filename": "",
     "model_id": "",
+    "tmp_path": "",
+    "existed_before": False,
     "message": "",
     "progress": 0.0,
     "downloaded_bytes": 0,
@@ -79,6 +86,16 @@ def _fmt_bytes(num_bytes: int | float | None) -> str:
         return f"{gb:.2f} GB"
     mb = num_bytes / (1024**2)
     return f"{mb:.0f} MB"
+
+
+def _fmt_date(dt: Any) -> str:
+    if not dt:
+        return ""
+    return str(dt)[:10]
+
+
+def _iso_key(dt: Any) -> str:
+    return str(dt) if dt else ""
 
 
 def _stt_manifest_path() -> Path:
@@ -103,6 +120,12 @@ def _record_tracked_stt_repo(repo_id: str) -> None:
     repos = _load_tracked_stt_repos()
     repos.add(repo_id)
     _stt_manifest_path().write_text(json.dumps(sorted(repos), indent=2), encoding="utf-8")
+
+
+def _hf_cache_paths(repo_id: str) -> tuple[Path, Path]:
+    hub_root = Path(HF_HUB_CACHE).resolve()
+    folder_name = f"models--{repo_id.replace('/', '--')}"
+    return hub_root / folder_name, hub_root / ".locks" / folder_name
 
 
 def _find_whisper_cli() -> str | None:
@@ -199,7 +222,6 @@ def allocate_vram_gb(gb: float) -> dict[str, Any]:
         )
 
     cmd_str = f"/usr/sbin/sysctl iogpu.wired_limit_mb={target_mb}"
-    # Fast path if NOPASSWD sudo is already configured for sysctl
     res = subprocess.run(
         ["sudo", "-n", "/usr/sbin/sysctl", f"iogpu.wired_limit_mb={target_mb}"],
         capture_output=True,
@@ -263,7 +285,6 @@ def _detect_mlx_stt_arch(repo_id: str, snapshot_path: Path, tracked_repos: set[s
             if any(k in arch_joined for k in ("whisper", "asr", "moonshine", "parakeet", "sensevoice", "voxtral", "wav2vec")):
                 return True, architectures[0]
             arch_label = model_type or (architectures[0] if architectures else "")
-            # Explicit non-STT architectures (LLMs/VLMs) unless explicitly downloaded via STT search
             if repo_id not in tracked_repos and arch_label:
                 return False, arch_label
         except Exception:
@@ -364,6 +385,8 @@ def _repo_bin_entries(api: HfApi, repo_id: str, name_filter: str = "") -> list[d
     installed_names = {p["name"] for p in list_local_whisper_models()}
     items: list[dict[str, Any]] = []
     nf = name_filter.lower().strip()
+    upd = _fmt_date(info.last_modified)
+    cre = _fmt_date(info.created_at)
     for sib in info.siblings or []:
         rfile = sib.rfilename
         if not rfile.endswith(".bin"):
@@ -374,23 +397,59 @@ def _repo_bin_entries(api: HfApi, repo_id: str, name_filter: str = "") -> list[d
         if nf and nf not in low and nf not in repo_id.lower():
             continue
         dst_name = Path(rfile).name if repo_id == "ggerganov/whisper.cpp" else f"{repo_id.replace('/', '__')}__{Path(rfile).name}"
+        sz = int(sib.size or 0)
+        sub_parts = [_fmt_bytes(sz), repo_id]
+        if upd:
+            sub_parts.append(f"Upd {upd}")
         items.append(
             {
                 "engine": "whisper_cpp",
                 "repo_id": repo_id,
                 "filename": rfile,
                 "label": f"{Path(rfile).name}",
-                "subtitle": f"{repo_id} • {_fmt_bytes(sib.size)}",
-                "size": _fmt_bytes(sib.size),
+                "subtitle": " • ".join(sub_parts),
+                "size": _fmt_bytes(sz),
+                "size_bytes": sz,
                 "downloads": int(info.downloads or 0),
+                "trending_score": float(getattr(info, "trending_score", 0) or 0),
+                "created_at": cre,
+                "created_ts": _iso_key(info.created_at),
+                "last_modified": upd,
+                "modified_ts": _iso_key(info.last_modified),
                 "installed": dst_name in installed_names or rfile in installed_names,
             }
         )
     return items
 
 
-def search_hf_models(query: str = "", engine: str = "whisper_cpp", limit: int = 20) -> list[dict[str, Any]]:
-    """Search HuggingFace Hub repos or inspect direct `owner/repo` paths per STT backend."""
+def _sort_hf_entries(entries: list[dict[str, Any]], sort_by: str) -> list[dict[str, Any]]:
+    if sort_by == "size_desc":
+        return sorted(entries, key=lambda x: (-int(x.get("size_bytes") or 0), -int(x.get("downloads") or 0)))
+    if sort_by == "size_asc":
+        return sorted(
+            entries,
+            key=lambda x: (
+                0 if int(x.get("size_bytes") or 0) > 0 else 1,
+                int(x.get("size_bytes") or 0),
+                -int(x.get("downloads") or 0),
+            ),
+        )
+    if sort_by == "last_modified":
+        return sorted(entries, key=lambda x: x.get("modified_ts") or "", reverse=True)
+    if sort_by == "created_at":
+        return sorted(entries, key=lambda x: x.get("created_ts") or "", reverse=True)
+    if sort_by == "trending":
+        return sorted(entries, key=lambda x: (-float(x.get("trending_score") or 0), -int(x.get("downloads") or 0)))
+    return sorted(entries, key=lambda x: (-int(x.get("downloads") or 0), -float(x.get("trending_score") or 0)))
+
+
+def search_hf_models(
+    query: str = "",
+    engine: str = "whisper_cpp",
+    sort_by: str = "downloads",
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Search HuggingFace Hub repos with exact sizes, dates, and flexible sorting per STT backend."""
     api = HfApi()
     q = query.strip()
 
@@ -410,8 +469,9 @@ def search_hf_models(query: str = "", engine: str = "whisper_cpp", limit: int = 
                     seen_keys.add(key)
                     results.append(item)
             if len(results) < limit and q:
+                hf_sort = "lastModified" if sort_by == "last_modified" else ("createdAt" if sort_by == "created_at" else "downloads")
                 try:
-                    repos = list(api.list_models(search=f"{q} ggml whisper", sort="downloads", limit=5))
+                    repos = list(api.list_models(search=f"{q} ggml whisper", sort=hf_sort, limit=5))
                 except Exception:
                     repos = []
                 for m in repos:
@@ -422,67 +482,123 @@ def search_hf_models(query: str = "", engine: str = "whisper_cpp", limit: int = 
                         if key not in seen_keys:
                             seen_keys.add(key)
                             results.append(item)
-                        if len(results) >= limit:
-                            break
-                    if len(results) >= limit:
-                        break
-        return results[:limit]
+        return _sort_hf_entries(results, sort_by)[:limit]
 
     # engine == "mlx_audio"
     installed_ids = {m["id"] for m in list_local_mlx_models()}
-    seen_repos: set[str] = set()
-    entries: list[dict[str, Any]] = []
+    hf_sort_map = {
+        "downloads": "downloads",
+        "trending": "trendingScore",
+        "last_modified": "lastModified",
+        "created_at": "createdAt",
+        "size_desc": "downloads",
+        "size_asc": "downloads",
+    }
+    hf_sort = hf_sort_map.get(sort_by, "downloads")
+    expand_fields = ["createdAt", "lastModified", "downloads", "pipeline_tag", "tags", "trendingScore"]
 
-    def _add_model_obj(m: Any, is_exact: bool = False) -> None:
-        rid = getattr(m, "id", "") or ""
-        if not rid or rid in seen_repos:
-            return
-        seen_repos.add(rid)
-        tags = list(getattr(m, "tags", None) or [])
-        ptag = getattr(m, "pipeline_tag", "") or ""
-        is_mlx = "mlx" in tags or "mlx" in rid.lower()
-        is_asr = ptag == "automatic-speech-recognition" or bool(_STT_NAME_RE.search(rid))
-        if not is_exact and not (is_mlx or is_asr):
-            return
-        size_bytes = sum((s.size or 0) for s in (getattr(m, "siblings", None) or []) if s.rfilename.endswith((".safetensors", ".bin", ".npz", ".gguf")))
-        badge = "MLX" if is_mlx else (ptag or "HF")
-        entries.append(
-            {
-                "engine": "mlx_audio",
-                "repo_id": rid,
-                "filename": "",
-                "label": rid,
-                "subtitle": f"{badge} • ↓{int(getattr(m, 'downloads', 0) or 0):,}" + (f" • {_fmt_bytes(size_bytes)}" if size_bytes > 0 else ""),
-                "size": _fmt_bytes(size_bytes) if size_bytes > 0 else "",
-                "downloads": int(getattr(m, "downloads", 0) or 0),
-                "is_mlx": is_mlx,
-                "installed": rid in installed_ids,
-            }
-        )
-
+    raw_candidates: dict[str, tuple[Any, bool]] = {}
     if "/" in q and " " not in q:
         try:
-            _add_model_obj(api.model_info(q, files_metadata=True), is_exact=True)
+            exact = api.model_info(q, files_metadata=True)
+            raw_candidates[exact.id] = (exact, True)
         except Exception:
             pass
 
-    queries_to_run: list[tuple[str, str | None]] = []
+    candidate_limit = min(24, max(limit, 18))
     if not q:
-        queries_to_run = [("whisper", "mlx"), ("Qwen3-ASR", "mlx"), ("asr", "mlx"), ("parakeet", "mlx")]
+        queries_to_run: list[tuple[str, str | None]] = [
+            ("whisper", "mlx"),
+            ("Qwen3-ASR", "mlx"),
+            ("asr", "mlx"),
+            ("parakeet", "mlx"),
+        ]
     else:
         queries_to_run = [(q, "mlx"), (q, "automatic-speech-recognition"), (q, None)]
 
     for sq, flt in queries_to_run:
         try:
-            for m in api.list_models(search=sq, filter=flt, sort="downloads", limit=min(limit, 12)):
-                _add_model_obj(m, is_exact=(flt is not None))
+            for m in api.list_models(search=sq, filter=flt, sort=hf_sort, limit=candidate_limit, expand=expand_fields):
+                rid = getattr(m, "id", "") or ""
+                if not rid or rid in raw_candidates:
+                    continue
+                tags = list(getattr(m, "tags", None) or [])
+                ptag = getattr(m, "pipeline_tag", "") or ""
+                is_mlx = "mlx" in tags or "mlx" in rid.lower()
+                is_asr = ptag == "automatic-speech-recognition" or bool(_STT_NAME_RE.search(rid))
+                if not (is_mlx or is_asr):
+                    continue
+                raw_candidates[rid] = (m, flt is not None)
         except Exception:
             continue
-        if len(entries) >= limit and q:
+        if len(raw_candidates) >= candidate_limit and q:
             break
 
-    entries.sort(key=lambda x: (not x["installed"], not x.get("is_mlx", False), -x["downloads"]))
-    return entries[:limit]
+    def _enrich_repo(pair: tuple[Any, bool]) -> dict[str, Any]:
+        m, _ = pair
+        rid = m.id
+        tags = list(getattr(m, "tags", None) or [])
+        ptag = getattr(m, "pipeline_tag", "") or ""
+        is_mlx = "mlx" in tags or "mlx" in rid.lower()
+        dl_count = int(getattr(m, "downloads", 0) or 0)
+        trend_score = float(getattr(m, "trending_score", 0) or 0)
+        created_at = getattr(m, "created_at", None)
+        last_modified = getattr(m, "last_modified", None)
+
+        sibs = getattr(m, "siblings", None) or []
+        size_bytes = sum((s.size or 0) for s in sibs)
+        if size_bytes <= 0:
+            try:
+                detail = api.model_info(rid, files_metadata=True)
+                size_bytes = sum((s.size or 0) for s in (detail.siblings or []))
+                if not created_at:
+                    created_at = detail.created_at
+                if not last_modified:
+                    last_modified = detail.last_modified
+                if not dl_count:
+                    dl_count = int(detail.downloads or 0)
+            except Exception:
+                pass
+
+        cre_s = _fmt_date(created_at)
+        upd_s = _fmt_date(last_modified)
+        badge = "MLX" if is_mlx else (ptag or "HF")
+        sz_str = _fmt_bytes(size_bytes) if size_bytes > 0 else "? size"
+        meta_parts = [sz_str, f"↓{dl_count:,}"]
+        if upd_s:
+            meta_parts.append(f"Upd {upd_s}")
+        elif cre_s:
+            meta_parts.append(f"New {cre_s}")
+        meta_parts.append(badge)
+
+        return {
+            "engine": "mlx_audio",
+            "repo_id": rid,
+            "filename": "",
+            "label": rid,
+            "subtitle": " • ".join(meta_parts),
+            "size": _fmt_bytes(size_bytes) if size_bytes > 0 else "",
+            "size_bytes": int(size_bytes),
+            "downloads": dl_count,
+            "trending_score": trend_score,
+            "created_at": cre_s,
+            "created_ts": _iso_key(created_at),
+            "last_modified": upd_s,
+            "modified_ts": _iso_key(last_modified),
+            "is_mlx": is_mlx,
+            "installed": rid in installed_ids,
+        }
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        entries = list(pool.map(_enrich_repo, list(raw_candidates.values())[:candidate_limit]))
+
+    # Keep exact `owner/repo` lookup pinned first when typed explicitly
+    if "/" in q and " " not in q:
+        exact_items = [e for e in entries if e["repo_id"].lower() == q.lower()]
+        rest = _sort_hf_entries([e for e in entries if e["repo_id"].lower() != q.lower()], sort_by)
+        return (exact_items + rest)[:limit]
+
+    return _sort_hf_entries(entries, sort_by)[:limit]
 
 
 def _set_dl_state(**kwargs: Any) -> dict[str, Any]:
@@ -492,7 +608,25 @@ def _set_dl_state(**kwargs: Any) -> dict[str, Any]:
         return dict(_DL_STATE)
 
 
-def _download_worker(repo_id: str, engine: str, filename: str) -> None:
+def _cleanup_canceled_download(engine: str, repo_id: str, tmp_path: str, existed_before: bool) -> None:
+    if tmp_path:
+        p = Path(tmp_path)
+        if p.is_file():
+            p.unlink(missing_ok=True)
+    if engine == "mlx_audio" and repo_id:
+        repo_dir, lock_dir = _hf_cache_paths(repo_id)
+        if lock_dir.exists():
+            shutil.rmtree(lock_dir, ignore_errors=True)
+        blobs_dir = repo_dir / "blobs"
+        if blobs_dir.is_dir():
+            for inc in blobs_dir.glob("*.incomplete"):
+                inc.unlink(missing_ok=True)
+        if not existed_before and repo_dir.is_dir():
+            shutil.rmtree(repo_dir, ignore_errors=True)
+
+
+def _download_worker(repo_id: str, engine: str, filename: str, existed_before: bool) -> None:
+    global _DL_PROC
     try:
         if engine == "whisper_cpp":
             config.ensure_dirs()
@@ -511,6 +645,7 @@ def _download_worker(repo_id: str, engine: str, filename: str) -> None:
 
             url = hf_hub_url(repo_id=repo_id, filename=filename)
             tmp = dst.with_suffix(".bin.part")
+            _set_dl_state(tmp_path=str(tmp))
             done = 0
             try:
                 with httpx.Client(timeout=httpx.Timeout(30.0, read=600.0), follow_redirects=True) as client:
@@ -521,17 +656,23 @@ def _download_worker(repo_id: str, engine: str, filename: str) -> None:
                         with tmp.open("wb") as fh:
                             last_upd = 0.0
                             for chunk in resp.iter_bytes(chunk_size=1024 * 512):
+                                if _DL_CANCEL_EVENT.is_set():
+                                    raise InterruptedError("Download canceled by user.")
                                 fh.write(chunk)
                                 done += len(chunk)
                                 now = time.time()
-                                if now - last_upd >= 0.35:
+                                if now - last_upd >= 0.3:
                                     pct = round((done / total) * 100, 1) if total > 0 else 0.0
                                     _set_dl_state(
                                         downloaded_bytes=done,
                                         progress=pct,
-                                        message=f"Downloading {dst_name}: {pct:.0f}% ({_fmt_bytes(done)} / {_fmt_bytes(total)})" if total else f"Downloading {dst_name}: {_fmt_bytes(done)}",
+                                        message=f"Downloading {dst_name}: {pct:.0f}% ({_fmt_bytes(done)} / {_fmt_bytes(total)})"
+                                        if total
+                                        else f"Downloading {dst_name}: {_fmt_bytes(done)}",
                                     )
                                     last_upd = now
+                if _DL_CANCEL_EVENT.is_set():
+                    raise InterruptedError("Download canceled by user.")
                 shutil.move(str(tmp), str(dst))
             finally:
                 if tmp.is_file():
@@ -546,18 +687,59 @@ def _download_worker(repo_id: str, engine: str, filename: str) -> None:
             )
             return
 
-        # engine == "mlx_audio": snapshot_download into standard HuggingFace Hub cache
-        _set_dl_state(message=f"Downloading {repo_id} via HuggingFace Hub cache (check storage)...")
-        local_snap = snapshot_download(repo_id=repo_id)
+        # engine == "mlx_audio": spawn cancelable subprocess using HuggingFace snapshot_download
+        repo_dir, _ = _hf_cache_paths(repo_id)
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from huggingface_hub import snapshot_download; print(snapshot_download(repo_id=sys.argv[1]))",
+                repo_id,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            start_new_session=True,
+        )
+        with _DL_LOCK:
+            _DL_PROC = proc
+
+        while True:
+            rc = proc.poll()
+            if _DL_CANCEL_EVENT.is_set():
+                raise InterruptedError("Download canceled by user.")
+            if rc is not None:
+                break
+            cached_bytes = 0
+            if repo_dir.is_dir():
+                cached_bytes = sum(f.stat().st_size for f in repo_dir.rglob("*") if f.is_file())
+            _set_dl_state(
+                downloaded_bytes=cached_bytes,
+                message=f"Downloading {repo_id}: {_fmt_bytes(cached_bytes)} in HF cache...",
+            )
+            time.sleep(0.45)
+
+        out_text = proc.stdout.read().strip() if proc.stdout else ""
+        if _DL_CANCEL_EVENT.is_set():
+            raise InterruptedError("Download canceled by user.")
+        if rc != 0:
+            raise RuntimeError(out_text.splitlines()[-1] if out_text else f"snapshot_download exited with {rc}")
+
         _record_tracked_stt_repo(repo_id)
         _set_dl_state(
             status="ready",
             model_id=repo_id,
             progress=100.0,
-            message=f"MLX model cached: {repo_id} ({Path(local_snap).name[:12]}...)",
+            message=f"MLX model cached: {repo_id}",
         )
+    except InterruptedError:
+        _cleanup_canceled_download(engine, repo_id, _DL_STATE.get("tmp_path", ""), existed_before)
+        _set_dl_state(status="canceled", message=f"Stopped & cleaned partial cache for {filename or repo_id}.")
     except Exception as exc:
         _set_dl_state(status="error", message=f"Download failed: {exc}")
+    finally:
+        with _DL_LOCK:
+            _DL_PROC = None
 
 
 def start_model_download(repo_id: str, engine: str = "whisper_cpp", filename: str = "") -> dict[str, Any]:
@@ -565,9 +747,16 @@ def start_model_download(repo_id: str, engine: str = "whisper_cpp", filename: st
     repo_id = repo_id.strip()
     if not repo_id:
         raise ValueError("repo_id is required.")
+
+    existed_before = False
+    if engine == "mlx_audio":
+        repo_dir, _ = _hf_cache_paths(repo_id)
+        existed_before = (repo_dir / "snapshots").is_dir() and any((repo_dir / "snapshots").iterdir())
+
     with _DL_LOCK:
         if _DL_STATE.get("status") == "downloading":
-            raise RuntimeError(f"Already downloading {_DL_STATE.get('repo_id') or _DL_STATE.get('filename')}. Please wait.")
+            raise RuntimeError(f"Already downloading {_DL_STATE.get('repo_id') or _DL_STATE.get('filename')}. Click Stop first.")
+        _DL_CANCEL_EVENT.clear()
         _DL_STATE.update(
             {
                 "status": "downloading",
@@ -575,6 +764,8 @@ def start_model_download(repo_id: str, engine: str = "whisper_cpp", filename: st
                 "repo_id": repo_id,
                 "filename": filename,
                 "model_id": "",
+                "tmp_path": "",
+                "existed_before": existed_before,
                 "message": f"Starting download: {filename or repo_id}...",
                 "progress": 0.0,
                 "downloaded_bytes": 0,
@@ -583,9 +774,42 @@ def start_model_download(repo_id: str, engine: str = "whisper_cpp", filename: st
             }
         )
         snapshot_state = dict(_DL_STATE)
-    th = threading.Thread(target=_download_worker, args=(repo_id, engine, filename), daemon=True)
+    th = threading.Thread(target=_download_worker, args=(repo_id, engine, filename, existed_before), daemon=True)
     th.start()
     return snapshot_state
+
+
+def cancel_model_download() -> dict[str, Any]:
+    """Stop active HF model download immediately and clean up incomplete cache/partial files."""
+    with _DL_LOCK:
+        proc = _DL_PROC
+        eng = _DL_STATE.get("engine", "")
+        repo_id = _DL_STATE.get("repo_id", "")
+        tmp_path = _DL_STATE.get("tmp_path", "")
+        existed_before = bool(_DL_STATE.get("existed_before", False))
+        was_downloading = _DL_STATE.get("status") == "downloading"
+        _DL_CANCEL_EVENT.set()
+
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+            proc.wait(timeout=1.5)
+        except Exception:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+
+    if was_downloading or tmp_path:
+        _cleanup_canceled_download(eng, repo_id, tmp_path, existed_before)
+
+    return _set_dl_state(
+        status="canceled",
+        message=f"Download stopped & partial files cleaned ({repo_id or 'idle'})." if was_downloading else "No active download.",
+    )
 
 
 def _srt_to_lrc(srt_text: str) -> tuple[str, str]:
@@ -704,7 +928,6 @@ def transcribe_audio(
             res = subprocess.run([*base_cmd, "--format", "srt"], capture_output=True, text=True)
             if res.returncode != 0:
                 err_txt = res.stderr.strip() or res.stdout.strip()
-                # Some non-Whisper ASR checkpoints (e.g. Qwen3-ASR without forced aligner) emit untimed text only.
                 if "timestamps" in err_txt.lower() or "subtitle export" in err_txt.lower():
                     res2 = subprocess.run([*base_cmd, "--format", "txt"], capture_output=True, text=True)
                     if res2.returncode != 0:

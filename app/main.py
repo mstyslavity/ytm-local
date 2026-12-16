@@ -783,10 +783,11 @@ def transcribe_vram_allocate(req: TranscribeVramRequest) -> dict[str, Any]:
 def transcribe_hf_search(
     q: str = Query(""),
     engine: str = Query("whisper_cpp"),
+    sort: str = Query("downloads"),
     limit: int = Query(18, ge=1, le=40),
 ) -> dict[str, Any]:
     try:
-        return {"items": transcribe_service.search_hf_models(query=q, engine=engine, limit=limit)}
+        return {"items": transcribe_service.search_hf_models(query=q, engine=engine, sort_by=sort, limit=limit)}
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"HuggingFace search failed: {exc}") from exc
 
@@ -794,6 +795,11 @@ def transcribe_hf_search(
 @app.get("/api/transcribe/download_status")
 def transcribe_download_status() -> dict[str, Any]:
     return transcribe_service.get_download_status()
+
+
+@app.post("/api/transcribe/download_cancel")
+def transcribe_download_cancel() -> dict[str, Any]:
+    return transcribe_service.cancel_model_download()
 
 
 @app.post("/api/transcribe/download_model")
