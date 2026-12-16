@@ -2,7 +2,9 @@
 
 A clean, open-source, self-hosted local music player and library manager built from scratch with **FastAPI**, **ytmusicapi**, **yt-dlp**, **spotifyscraper**, **mutagen**, **FFmpeg**, and a **Web Audio API** DSP studio.
 
-Stream ad-free across sources, export your tracks/playlists into standard **VLC-compatible formats** (`.m4a`, `.mp3`, `.opus`, `.flac` with cover art, tags, and `.lrc` sidecars), and sync lyrics live.
+Stream ad-free across sources, export tracks and playlists into standard **VLC-compatible formats** (`.m4a`, `.mp3`, `.opus`, `.flac` with cover art, metadata tags, and `.lrc` sidecars), and sync lyrics live.
+
+![YTM Local playing a Bandcamp LP with live 10-Band EQ and spectrum visualizer](docs/screenshots/bandcamp.jpeg)
 
 ## Features
 
@@ -10,7 +12,7 @@ Stream ad-free across sources, export your tracks/playlists into standard **VLC-
   - **YouTube Music**: Songs, Artists (with Top Songs, Albums, Singles), Albums, Playlists, Videos. Optional browser-header auth unlocks your private playlists and Liked Songs.
   - **SoundCloud**: Direct search and track/set/artist URL import (HLS `m3u8` streams auto-remux via `ffmpeg` for smooth browser scrubbing).
   - **Spotify (Auto-Matched)**: Search Spotify tracks, artists, albums, and playlists—or paste `open.spotify.com/...` URLs—and stream/export matched audio while preserving Spotify metadata and cover art.
-  - **Bandcamp**: Paste any `https://<artist>.bandcamp.com/track/...`, `/album/...`, or `/music` discography URL (or artist handle).
+  - **Bandcamp**: Paste any `https://<artist>.bandcamp.com/track/...`, `/album/...`, or `/music` discography URL (or enter an artist handle). *(Note: Bandcamp's global search page is gated behind an anti-bot challenge, so Bandcamp supports direct track/album/artist URLs rather than keyword search.)*
 - **VLC-Native Offline Export**:
   - Save individual tracks or entire playlists/albums directly as `.m4a` (AAC), `.mp3` (ID3v2.3 + `USLT` + `SYLT`), `.opus`, or `.flac`.
   - Automatically embeds cover art, tags, lyrics, and writes adjacent `.lrc` sidecar files.
@@ -24,6 +26,33 @@ Stream ad-free across sources, export your tracks/playlists into standard **VLC-
   - 10-band Graphic EQ (`32Hz–16kHz`) with presets (`Flat`, `Hans Zimmer / Cinema`, `Bass Boost`, `Vocal Clarity`, `Electronic`, `Late Night`).
   - Preamp gain, Night Compressor (`DynamicsCompressorNode`), stereo balance, playback speed (`0.5x–2.0x`), sleep timer, and macOS/browser MediaSession controls.
 
+## Screenshots
+
+### Local VLC Library & Embedded Lyrics
+![Local VLC Library with M4A files and embedded lyrics panel](docs/screenshots/playlist_vlc.jpeg)
+
+### Artist View & Multi-Source Search
+![YouTube Music Artist View with Top Songs, Albums, Singles, and Audio FX](docs/screenshots/ytm_example.jpeg)
+
+![Spotify Artist search with matched playback and lyrics](docs/screenshots/spotify_search_example.jpeg)
+
+### Mixed Queue & Live Audio FX Studio
+<table>
+  <tr>
+    <td valign="top" width="65%">
+      <img src="docs/screenshots/mixed_playlist_example.jpeg" alt="Mixed multi-source queue: YTM M4A, Spotify, SoundCloud, YouTube, Bandcamp" />
+      <br /><sub>Mixed playback queue combining YTM, local M4A, Spotify match, SoundCloud, YouTube, and Bandcamp tracks.</sub>
+    </td>
+    <td valign="top" width="35%">
+      <img src="docs/screenshots/eq_fx.jpeg" alt="Web Audio 10-band EQ presets, spectrum visualizer, and Night Compressor" />
+      <br /><sub>10-Band EQ presets, live spectrum, Preamp, Speed, and Night Compressor.</sub>
+    </td>
+  </tr>
+</table>
+
+### Export Formats, Local Folders & YTM Auth
+![Settings and optional YouTube Music header auth](docs/screenshots/local_lib_settings.jpeg)
+
 ## Requirements
 
 - **Python** 3.11+ (`uv` recommended, or standard `venv` + `pip`)
@@ -32,8 +61,8 @@ Stream ad-free across sources, export your tracks/playlists into standard **VLC-
 ## Quick Start
 
 ```bash
-git clone <your-repo-url>
-cd ytm_player
+git clone https://github.com/mstyslavity/ytm-local.git
+cd ytm-local
 chmod +x run.sh
 ./run.sh
 ```
