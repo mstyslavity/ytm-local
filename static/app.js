@@ -107,6 +107,7 @@ function switchView(name) {
   if (name === "local") loadLocalLibrary();
   if (name === "downloads") refreshDownloads();
   if (name === "ytm-lib") loadYtmLibrary();
+  if (name === "apple-lib") loadAppleLibrary();
   if (name === "saved") loadSavedPlaylists();
   if (name === "queue") renderQueue();
   if (name === "settings") loadSettings();
@@ -132,7 +133,7 @@ function trackThumb(t) {
 }
 
 function sourceLabel(kind) {
-  const map = { ytm: "YTM", sc: "SC", bc: "BANDCAMP", sp: "SPOTIFY", yt: "YT", local: "LOCAL" };
+  const map = { ytm: "YTM", sc: "SC", bc: "BANDCAMP", sp: "SPOTIFY", am: "APPLE", yt: "YT", local: "LOCAL" };
   return map[kind] || (kind || "AUDIO").toUpperCase();
 }
 
@@ -250,7 +251,7 @@ function renderTrackList(container, tracks, opts = {}) {
       actions.appendChild(rmBtn);
     }
 
-    if (t.video_id || t.source_url || t.source_kind === "sp") {
+    if (t.video_id || t.source_url || t.source_kind === "sp" || t.source_kind === "am") {
       const dlBtn = document.createElement("button");
       dlBtn.className = "btn small accent";
       dlBtn.textContent = t.local_path ? "Re-save" : "VLC Save";
@@ -1228,7 +1229,7 @@ async function startTrack(track) {
   audio.playbackRate = state.fx.speed;
 
   const dlBtn = el("np-dl-btn");
-  if ((track.video_id || track.source_url || track.source_kind === "sp") && !track.local_path) {
+  if ((track.video_id || track.source_url || track.source_kind === "sp" || track.source_kind === "am") && !track.local_path) {
     dlBtn.classList.remove("hidden");
     dlBtn.onclick = () => queueSingleDownload(track);
   } else {
@@ -1494,6 +1495,125 @@ async function loadYtmLibrary() {
 }
 el("ytm-lib-refresh").onclick = loadYtmLibrary;
 
+/* My Apple Music Library & Export Importer */
+async function loadAppleLibrary() {
+  const box = el("apple-lib-content");
+  box.innerHTML = `<div class="empty-hint">Checking Apple Music cloud library...</div>`;
+  try {
+    const data = await api("/api/apple/library");
+    if (!data.authenticated) {
+      box.innerHTML = `
+        <div class="card">
+          <h2>Apple Music Cloud Library Not Connected</h2>
+          <p class="muted">
+            To browse your personal Apple Music cloud playlists &amp; Library Songs live, go to
+            <strong>Settings &amp; Auth</strong> and paste headers from <code>amp-api.music.apple.com</code>.
+            For <strong>ex-Apple Music users</strong>, import your exported <code>.xml</code> / <code>.txt</code> / <code>.m3u8</code>
+            file right above, or paste any public <code>music.apple.com</code> playlist link in <strong>Playlist / URL</strong>.
+          </p>
+          <div><button class="btn primary" onclick="switchView('settings')">Open Settings &amp; Auth</button></div>
+        </div>
+      `;
+      return;
+    }
+    box.innerHTML = "";
+    const plHeader = document.createElement("h3");
+    plHeader.textContent = "Your Apple Music Cloud Playlists";
+    box.appendChild(plHeader);
+    const plBox = document.createElement("div");
+    plBox.className = "track-list";
+    renderCollectionList(plBox, data.playlists || []);
+    box.appendChild(plBox);
+
+    const lkHeader = document.createElement("h3");
+    lkHeader.textContent = "Apple Music Library Songs";
+    lkHeader.style.marginTop = "20px";
+    box.appendChild(lkHeader);
+    const lkBox = document.createElement("div");
+    lkBox.className = "track-list";
+    renderTrackList(lkBox, data.liked || []);
+    box.appendChild(lkBox);
+  } catch (err) {
+    box.innerHTML = `<div class="empty-hint"></div>`;
+    box.firstElementChild.textContent = `Error: ${err.message}`;
+  }
+}
+el("apple-lib-refresh").onclick = loadAppleLibrary;
+
+el("apple-export-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const fileInput = el("apple-export-file");
+  const msgEl = el("apple-export-msg");
+  const resBox = el("apple-import-results");
+  const file = fileInput.files?.[0];
+  if (!file) {
+    msgEl.textContent = "Choose an Apple Music / iTunes .xml, .txt, or .m3u8 export file first.";
+    return;
+  }
+  const saveToMixed = Boolean(el("apple-export-save").checked);
+  const btn = el("apple-export-btn");
+  btn.disabled = true;
+  msgEl.textContent = `Importing ${file.name}...`;
+  resBox.innerHTML = "";
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("save_to_mixed", saveToMixed ? "true" : "false");
+    const r = await fetch("/api/apple/import_export", { method: "POST", body: fd });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      throw new Error(body.detail || r.statusText || "Import failed");
+    }
+    msgEl.textContent = `Imported ${body.imported_count} playlist(s) (${body.total_tracks} tracks)${saveToMixed ? " and saved to Mixed Playlists." : "."}`;
+    (body.playlists || []).forEach((pl) => {
+      const row = document.createElement("div");
+      row.className = "track-row";
+      const main = document.createElement("div");
+      main.className = "t-main";
+      const tDiv = document.createElement("div");
+      tDiv.className = "t-title";
+      tDiv.textContent = pl.name || "Imported Playlist";
+      const sDiv = document.createElement("div");
+      sDiv.className = "t-sub";
+      sDiv.textContent = `${pl.track_count || 0} tracks`;
+      main.append(tDiv, sDiv);
+
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "btn small primary";
+      openBtn.textContent = "Open in Player";
+      openBtn.onclick = () => {
+        displayLoadedCollection({
+          title: pl.name || "Imported Playlist",
+          id: pl.id || "",
+          source_kind: "am",
+          tracks: pl.tracks || [],
+          collections: [],
+        });
+      };
+
+      const act = document.createElement("div");
+      act.className = "t-actions";
+      act.appendChild(openBtn);
+      if (saveToMixed && pl.id && !String(pl.id).startsWith("import:")) {
+        const mixedBtn = document.createElement("button");
+        mixedBtn.type = "button";
+        mixedBtn.className = "btn small";
+        mixedBtn.textContent = "Mixed Playlists";
+        mixedBtn.onclick = () => switchView("saved");
+        act.appendChild(mixedBtn);
+      }
+      row.append(document.createElement("div"), main, document.createElement("div"), act);
+      resBox.appendChild(row);
+    });
+    fileInput.value = "";
+  } catch (err) {
+    msgEl.textContent = `Import error: ${err.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 /* Local Library */
 async function loadLocalLibrary() {
   const data = await api("/api/local/tracks");
@@ -1578,7 +1698,11 @@ setInterval(() => {
 
 /* Settings & Auth */
 async function loadSettings() {
-  const [s, a] = await Promise.all([api("/api/settings"), api("/api/auth/status")]);
+  const [s, a, am] = await Promise.all([
+    api("/api/settings"),
+    api("/api/auth/status"),
+    api("/api/apple/auth/status").catch(() => ({ authenticated: false })),
+  ]);
   el("set-download-dir").value = s.download_dir || "";
   el("set-dataset-dir").value = s.dataset_dir || s.download_dir || "";
   el("set-extra-dirs").value = (s.extra_local_dirs || []).join("\n");
@@ -1588,11 +1712,19 @@ async function loadSettings() {
   el("set-embed-lyr").checked = Boolean(s.embed_lyrics);
   el("set-loudnorm").checked = Boolean(s.loudnorm_export);
   updateAuthPill(a.authenticated);
+  updateAppleAuthPill(Boolean(am?.authenticated));
 }
 
 function updateAuthPill(ok) {
   const pill = el("auth-pill");
   pill.textContent = ok ? "YTM: Connected" : "YTM: Public Mode";
+  pill.className = `status-pill ${ok ? "online" : "offline"}`;
+}
+
+function updateAppleAuthPill(ok) {
+  const pill = el("apple-auth-pill");
+  if (!pill) return;
+  pill.textContent = ok ? "Apple: Connected" : "Apple: Public/Import";
   pill.className = `status-pill ${ok ? "online" : "offline"}`;
 }
 
@@ -1637,6 +1769,26 @@ el("auth-clear-btn").onclick = async () => {
   await api("/api/auth", { method: "DELETE" });
   updateAuthPill(false);
   el("auth-msg").textContent = "Disconnected.";
+};
+
+el("apple-auth-save-btn").onclick = async () => {
+  el("apple-auth-msg").textContent = "Validating Apple Music headers...";
+  try {
+    const res = await api("/api/apple/auth", {
+      method: "POST",
+      body: JSON.stringify({ headers_raw: el("apple-auth-headers").value }),
+    });
+    updateAppleAuthPill(true);
+    el("apple-auth-msg").textContent = `Connected! Verified ${res.sample_playlists ?? 0} cloud playlists.`;
+  } catch (err) {
+    el("apple-auth-msg").textContent = err.message;
+  }
+};
+
+el("apple-auth-clear-btn").onclick = async () => {
+  await api("/api/apple/auth", { method: "DELETE" });
+  updateAppleAuthPill(false);
+  el("apple-auth-msg").textContent = "Apple Music disconnected.";
 };
 
 /* Synced Lyrics & Tap-to-Sync Studio */
@@ -2048,20 +2200,43 @@ function renderVramInfo(vram) {
   el("tr-vram-readout").textContent = `${activeText} / ${vram.total_gb} GB`;
 }
 
+const ENGINE_UI = {
+  whisper_cpp: {
+    listKey: "whisper_models",
+    placeholder: "Search HF ggml or paste repo (ggerganov/whisper.cpp)...",
+    emptyOption: "No local GGML .bin model found — search HF below",
+    searchLabel: "GGML .bin",
+  },
+  mlx_audio: {
+    listKey: "mlx_models",
+    placeholder: "Search MLX STT or paste repo (mlx-community/whisper-large-v3-turbo)...",
+    emptyOption: "No local MLX STT model found — search HF below",
+    searchLabel: "MLX STT",
+  },
+  transformers: {
+    listKey: "transformers_models",
+    placeholder: "Search HF ASR or paste repo (bosonai/higgs-audio-v3-8b-stt, openai/whisper-large-v3)...",
+    emptyOption: "No local HF Transformers audio model found — search HF below",
+    searchLabel: "HF Transformers Audio",
+  },
+};
+
+function getEngineUi(eng) {
+  return ENGINE_UI[eng] || ENGINE_UI.whisper_cpp;
+}
+
 function updateHfPlaceholder() {
-  const eng = el("tr-engine").value;
-  el("tr-hf-query").placeholder = eng === "mlx_audio"
-    ? "Search HF or paste repo (Qwen3-ASR, whisper-large-v3-mlx)..."
-    : "Search HF ggml or paste repo (ggerganov/whisper.cpp)...";
+  el("tr-hf-query").placeholder = getEngineUi(el("tr-engine").value).placeholder;
 }
 
 function renderLocalModelsForEngine(preferModelId = "") {
   const st = _trStatusCache;
   const eng = el("tr-engine").value;
+  const ui = getEngineUi(eng);
   const sel = el("tr-model-select");
   const prev = preferModelId || sel.value;
   sel.innerHTML = "";
-  const list = eng === "mlx_audio" ? (st?.mlx_models || []) : (st?.whisper_models || []);
+  const list = st?.[ui.listKey] || [];
   if (list.length) {
     list.forEach((m) => {
       const opt = document.createElement("option");
@@ -2075,9 +2250,7 @@ function renderLocalModelsForEngine(preferModelId = "") {
   } else {
     const opt = document.createElement("option");
     opt.value = "";
-    opt.textContent = eng === "mlx_audio"
-      ? "No local MLX STT model found — search HF below"
-      : "No local GGML .bin model found — search HF below";
+    opt.textContent = ui.emptyOption;
     sel.appendChild(opt);
   }
 }
@@ -2145,7 +2318,8 @@ function renderHfResults(items) {
   }
   const st = _trStatusCache;
   const eng = el("tr-engine").value;
-  const localIds = new Set((eng === "mlx_audio" ? st?.mlx_models : st?.whisper_models)?.flatMap((m) => [m.id, m.name]) || []);
+  const listKey = getEngineUi(eng).listKey;
+  const localIds = new Set((st?.[listKey] || []).flatMap((m) => [m.id, m.name]));
 
   items.forEach((item) => {
     const row = document.createElement("div");
@@ -2183,7 +2357,7 @@ async function runHfSearch() {
   const q = el("tr-hf-query").value.trim();
   const engine = el("tr-engine").value;
   const sort = el("tr-hf-sort").value;
-  el("tr-status").textContent = `Searching HuggingFace (${engine === "mlx_audio" ? "MLX / ASR" : "GGML .bin"})...`;
+  el("tr-status").textContent = `Searching HuggingFace (${getEngineUi(engine).searchLabel})...`;
   try {
     const qs = new URLSearchParams({ q, engine, sort, limit: "18" });
     const res = await api(`/api/transcribe/hf_search?${qs.toString()}`);

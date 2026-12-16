@@ -11,12 +11,13 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import (
+    apple_music_service,
     config,
     db,
     info_dataset_service,
@@ -199,7 +200,7 @@ def remove_auth() -> dict[str, bool]:
 @app.get("/api/search")
 def search(
     q: str = Query(..., min_length=1),
-    source: str = Query("ytm", pattern="^(ytm|soundcloud|spotify|youtube|bandcamp)$"),
+    source: str = Query("ytm", pattern="^(ytm|soundcloud|spotify|apple_music|youtube|bandcamp)$"),
     filter: str = Query("songs", pattern="^(songs|videos|albums|playlists|artists)$"),
     limit: int = Query(25, ge=1, le=50),
 ) -> dict[str, Any]:
@@ -214,14 +215,81 @@ def search(
 @app.get("/api/artist")
 def get_artist(
     id: str = Query(..., min_length=1),
-    source: str = Query("ytm", pattern="^(ytm|sp|spotify)$"),
+    source: str = Query("ytm", pattern="^(ytm|sp|spotify|am|apple_music)$"),
 ) -> dict[str, Any]:
     try:
         if source in {"sp", "spotify"}:
             return sources_service.get_spotify_artist(id)
+        if source in {"am", "apple_music"}:
+            return apple_music_service.get_apple_music_artist(id)
         return ytm_service.get_ytm_artist(id)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Failed to load artist: {exc}") from exc
+
+
+@app.get("/api/apple/auth/status")
+def apple_auth_status() -> dict[str, bool]:
+    return {"authenticated": apple_music_service.is_apple_authenticated()}
+
+
+@app.post("/api/apple/auth")
+def set_apple_auth(payload: AuthPayload) -> dict[str, Any]:
+    if not payload.headers_raw.strip():
+        raise HTTPException(status_code=400, detail="Paste raw HTTP request headers from music.apple.com.")
+    try:
+        return apple_music_service.save_apple_auth_headers(payload.headers_raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Apple Music auth setup failed: {exc}") from exc
+
+
+@app.delete("/api/apple/auth")
+def remove_apple_auth() -> dict[str, bool]:
+    apple_music_service.clear_apple_auth()
+    return {"authenticated": False}
+
+
+@app.get("/api/apple/library")
+def apple_library() -> dict[str, Any]:
+    try:
+        return apple_music_service.get_apple_library()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to fetch Apple Music library: {exc}") from exc
+
+
+@app.get("/api/apple/playlist")
+def apple_playlist(id: str = Query(..., min_length=1)) -> dict[str, Any]:
+    try:
+        s = id.strip()
+        low = s.lower()
+        if low.startswith(("http://", "https://", "music:", "itmss:", "pl.")) or "music.apple.com" in low or "itunes.apple.com" in low:
+            return apple_music_service.load_apple_music_url(s)
+        return apple_music_service.load_apple_library_playlist(s)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to load Apple Music playlist: {exc}") from exc
+
+
+@app.post("/api/apple/import_export")
+async def apple_import_export(
+    file: UploadFile = File(...),
+    save_to_mixed: bool = Form(True),
+) -> dict[str, Any]:
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    if len(raw_bytes) > 25 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="Export file exceeds 25 MB limit.")
+    try:
+        return apple_music_service.import_apple_export(
+            filename=file.filename or "playlist.xml",
+            raw_bytes=raw_bytes,
+            save_to_mixed=save_to_mixed,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed to import Apple Music file: {exc}") from exc
 
 
 @app.get("/api/ytm/library")
@@ -811,6 +879,8 @@ def transcribe_download_model(req: TranscribeModelDownloadRequest) -> dict[str, 
         repo_id = "ggerganov/whisper.cpp"
         filename = f"ggml-{req.model_key.strip()}.bin"
         engine = "whisper_cpp"
+    if engine not in {"whisper_cpp", "mlx_audio", "transformers"}:
+        raise HTTPException(status_code=400, detail=f"Unsupported engine: {engine}")
     try:
         return transcribe_service.start_model_download(repo_id=repo_id, engine=engine, filename=filename)
     except ValueError as exc:

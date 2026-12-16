@@ -19,7 +19,7 @@ import yt_dlp
 import ytmusicapi
 from ytmusicapi import YTMusic
 
-from . import config, db, lyrics_service, media_tags, sources_service
+from . import apple_music_service, config, db, lyrics_service, media_tags, sources_service
 
 _YTM_LOCK = threading.Lock()
 _YTM_CLIENT: YTMusic | None = None
@@ -222,10 +222,20 @@ def get_ytm_artist(channel_id: str) -> dict[str, Any]:
 
 
 def search_multi(query: str, source: str = "ytm", filter_type: str = "songs", limit: int = 25) -> dict[str, Any]:
-    """Unified multi-source search across YTM, SoundCloud, Spotify, YouTube, and Bandcamp URLs."""
+    """Unified multi-source search across YTM, SoundCloud, Spotify, Apple Music, YouTube, and Bandcamp URLs."""
     q = query.strip()
+    q_low = q.lower()
     # Direct URL pasted into Search box routes cleanly to URL/collection loader
-    if "://" in q or "bandcamp.com" in q or "soundcloud.com" in q or "open.spotify.com" in q or q.startswith("spotify:"):
+    if (
+        "://" in q
+        or "bandcamp.com" in q_low
+        or "soundcloud.com" in q_low
+        or "open.spotify.com" in q_low
+        or q_low.startswith("spotify:")
+        or "music.apple.com" in q_low
+        or "itunes.apple.com" in q_low
+        or q_low.startswith(("music:", "itmss:"))
+    ):
         loaded = load_any_url_or_id(q)
         return {"mode": "url_result", "loaded": loaded}
 
@@ -233,6 +243,8 @@ def search_multi(query: str, source: str = "ytm", filter_type: str = "songs", li
         return {"mode": "list", "items": search_ytm(q, filter_type=filter_type, limit=limit), "filter": filter_type, "source": "ytm"}
     if source == "spotify":
         return {"mode": "list", "items": sources_service.search_spotify(q, filter_type=filter_type, limit=min(limit, 20)), "filter": filter_type, "source": "spotify"}
+    if source == "apple_music":
+        return {"mode": "list", "items": apple_music_service.search_apple_music(q, filter_type=filter_type, limit=min(limit, 25)), "filter": filter_type, "source": "apple_music"}
     if source == "soundcloud":
         return {"mode": "list", "items": sources_service.search_ytdlp(q, "soundcloud", limit=min(limit, 20)), "filter": "songs", "source": "soundcloud"}
     if source == "youtube":
@@ -269,11 +281,15 @@ def extract_playlist_id(url_or_id: str) -> tuple[str, str]:
 
 
 def load_any_url_or_id(url_or_id: str, limit: int = 200) -> dict[str, Any]:
-    """Load tracks/albums from Spotify, Bandcamp, SoundCloud, YouTube, or YTM IDs."""
+    """Load tracks/albums from Spotify, Apple Music, Bandcamp, SoundCloud, YouTube, or YTM IDs."""
     s = url_or_id.strip()
     low = s.lower()
     if "open.spotify.com/" in low or low.startswith("spotify:"):
         return sources_service.load_spotify_url(s, max_tracks=min(limit, 150))
+    if low.startswith("am_lib:"):
+        return apple_music_service.load_apple_library_playlist(s, max_tracks=min(limit, 300))
+    if "music.apple.com/" in low or "itunes.apple.com/" in low or low.startswith(("music:", "itmss:")):
+        return apple_music_service.load_apple_music_url(s, max_tracks=min(limit, 200))
     if "bandcamp.com" in low:
         return sources_service.load_ytdlp_url(s, "bc")
     if "soundcloud.com" in low:
@@ -469,7 +485,7 @@ def resolve_stream_target(
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Resolve any playable track into an HTTP stream descriptor or cached local seekable file."""
-    if source_kind == "sp" and not video_id and match_query:
+    if source_kind in {"sp", "am"} and not video_id and match_query:
         matched = resolve_spotify_match(match_query, duration_sec)
         video_id = matched["video_id"]
         source_url = matched["source_url"]
@@ -639,7 +655,7 @@ def download_track_job(
         dl_video_id = video_id
         dl_url = f"https://music.youtube.com/watch?v={video_id}" if video_id else source_url
 
-        if source_kind == "sp" and not video_id:
+        if source_kind in {"sp", "am"} and not video_id:
             q = match_query or f"{artist} - {title}"
             matched = resolve_spotify_match(q, duration_sec)
             dl_video_id = matched["video_id"]

@@ -13,7 +13,7 @@ from typing import Any
 import yt_dlp
 from spotify_scraper import SpotifyClient
 
-from . import config, db, media_tags, sources_service, ytm_service
+from . import apple_music_service, config, db, media_tags, sources_service, ytm_service
 
 _INFO_CACHE: dict[str, dict[str, Any]] = {}
 _CACHE_LOCK = threading.Lock()
@@ -138,6 +138,19 @@ def fetch_track_and_artist_info(
                             artist_info["photo_url"] = max(a_imgs, key=lambda x: int(getattr(x, "width", 0) or 0)).url
             finally:
                 sc_client.close()
+
+        elif kind == "am":
+            art_am, trk_am = apple_music_service.get_apple_track_and_artist_info(
+                source_url=source_url,
+                artist=artist,
+                title=title,
+            )
+            for k in ("name", "bio", "photo_url", "subtitle"):
+                if art_am.get(k):
+                    artist_info[k] = _clean_text(art_am[k]) if k == "bio" else art_am[k]
+            for k in ("album", "cover_url", "release_year"):
+                if trk_am.get(k):
+                    track_info[k] = trk_am[k]
     except Exception:
         pass
 

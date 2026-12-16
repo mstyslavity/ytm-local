@@ -1,4 +1,4 @@
-"""Local audio transcription via whisper.cpp (`whisper-cli`) or `mlx_audio` + HF Hub & macOS VRAM helpers."""
+"""Local audio transcription via whisper.cpp (`whisper-cli`), `mlx_audio`, or HF `transformers` + VRAM helpers."""
 
 from __future__ import annotations
 
@@ -23,8 +23,9 @@ from huggingface_hub.constants import HF_HUB_CACHE
 
 from . import config, db, ytm_service
 
-_MLX_PYTHON: str | None = None
-_MLX_CHECKED = False
+_PYTHON_BIN_CACHE: dict[str, str | None] = {}
+_HF_ENGINES = frozenset({"mlx_audio", "transformers"})
+_RUNNER_PATH = Path(__file__).resolve().with_name("hf_transcribe_runner.py")
 
 _STT_MODEL_TYPES = {
     "whisper",
@@ -53,9 +54,33 @@ _STT_MODEL_TYPES = {
     "hubert",
 }
 
+_TRANSFORMERS_AUDIO_MODEL_TYPES = _STT_MODEL_TYPES | {
+    "higgs_audio_3",
+    "higgs_audio_v2",
+    "granite_speech5_ctc",
+    "granite_speech_plus",
+    "kyutai_speech_to_text",
+    "moonshine_streaming",
+    "parakeet_ctc",
+    "parakeet_tdt",
+    "qwen2_5_omni",
+    "qwen3_omni_moe",
+    "seamless_m4t",
+    "seamless_m4t_v2",
+    "speech_encoder_decoder",
+    "speech_to_text",
+    "speecht5",
+    "unispeech",
+    "unispeech_sat",
+    "wav2vec2_bert",
+    "wav2vec2_conformer",
+    "wavlm",
+}
+
 _STT_NAME_RE = re.compile(
     r"(whisper|[-_/]asr\b|\basr[-_/]|[-_/]stt\b|transcrib|parakeet|moonshine|sensevoice|"
-    r"voxtral|granite[-_]speech|vibevoice|glmasr|cohere[-_]asr|forcedaligner|canary)",
+    r"voxtral|granite[-_]speech|vibevoice|glmasr|cohere[-_]asr|forcedaligner|canary|"
+    r"higgs[-_]audio|qwen\d*[-_]audio|seamless[-_]m4t|wav2vec)",
     re.IGNORECASE,
 )
 
@@ -102,24 +127,46 @@ def _stt_manifest_path() -> Path:
     return config.DATA_DIR / "stt_repos.json"
 
 
-def _load_tracked_stt_repos() -> set[str]:
+def _load_tracked_stt_manifest() -> dict[str, set[str]]:
+    """Load engine-scoped tracked HF repos, migrating legacy list manifests cleanly."""
+    out: dict[str, set[str]] = {"mlx_audio": set(), "transformers": set(), "_legacy": set()}
     p = _stt_manifest_path()
     if not p.is_file():
-        return set()
+        return out
     try:
         data = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(data, list):
-            return {str(x) for x in data if isinstance(x, str)}
+            out["_legacy"] = {str(x) for x in data if isinstance(x, str)}
+        elif isinstance(data, dict):
+            for key in ("mlx_audio", "transformers"):
+                vals = data.get(key)
+                if isinstance(vals, list):
+                    out[key] = {str(x) for x in vals if isinstance(x, str)}
     except Exception:
         pass
-    return set()
+    return out
 
 
-def _record_tracked_stt_repo(repo_id: str) -> None:
+def _load_tracked_stt_repos(engine: str | None = None) -> set[str]:
+    manifest = _load_tracked_stt_manifest()
+    if engine in ("mlx_audio", "transformers"):
+        return manifest[engine] | manifest["_legacy"]
+    return manifest["mlx_audio"] | manifest["transformers"] | manifest["_legacy"]
+
+
+def _record_tracked_stt_repo(repo_id: str, engine: str = "mlx_audio") -> None:
     config.ensure_dirs()
-    repos = _load_tracked_stt_repos()
-    repos.add(repo_id)
-    _stt_manifest_path().write_text(json.dumps(sorted(repos), indent=2), encoding="utf-8")
+    manifest = _load_tracked_stt_manifest()
+    bucket = engine if engine in ("mlx_audio", "transformers") else "mlx_audio"
+    for legacy_id in manifest["_legacy"]:
+        target = "mlx_audio" if "mlx" in legacy_id.lower() else "transformers"
+        manifest[target].add(legacy_id)
+    manifest[bucket].add(repo_id)
+    payload = {
+        "mlx_audio": sorted(manifest["mlx_audio"]),
+        "transformers": sorted(manifest["transformers"]),
+    }
+    _stt_manifest_path().write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
 def _hf_cache_paths(repo_id: str) -> tuple[Path, Path]:
@@ -134,12 +181,12 @@ def _find_whisper_cli() -> str | None:
     )
 
 
-def _find_mlx_python() -> str | None:
-    global _MLX_PYTHON, _MLX_CHECKED
-    if _MLX_CHECKED:
-        return _MLX_PYTHON
-    _MLX_CHECKED = True
+def _find_python_with_import(import_stmt: str) -> str | None:
+    """Locate a Python interpreter capable of importing the given module(s)."""
+    if import_stmt in _PYTHON_BIN_CACHE:
+        return _PYTHON_BIN_CACHE[import_stmt]
     candidates = [
+        sys.executable,
         shutil.which("python3"),
         "/Library/Frameworks/Python.framework/Versions/3.14/bin/python3",
         "/opt/homebrew/bin/python3",
@@ -151,17 +198,26 @@ def _find_mlx_python() -> str | None:
         seen.add(py)
         try:
             res = subprocess.run(
-                [py, "-c", "import mlx_audio.stt"],
+                [py, "-c", import_stmt],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                timeout=8,
             )
             if res.returncode == 0:
-                _MLX_PYTHON = py
+                _PYTHON_BIN_CACHE[import_stmt] = py
                 return py
         except Exception:
             continue
+    _PYTHON_BIN_CACHE[import_stmt] = None
     return None
+
+
+def _find_mlx_python() -> str | None:
+    return _find_python_with_import("import mlx_audio.stt")
+
+
+def _find_transformers_python() -> str | None:
+    return _find_python_with_import("import transformers, torch")
 
 
 def _read_sysctl_int(key: str) -> int:
@@ -270,38 +326,136 @@ def list_local_whisper_models() -> list[dict[str, str]]:
     return out
 
 
-def _detect_mlx_stt_arch(repo_id: str, snapshot_path: Path, tracked_repos: set[str]) -> tuple[bool, str]:
-    """Determine if a cached HF repo or local folder is compatible with mlx_audio.stt."""
-    arch_label = ""
-    cfg_file = snapshot_path / "config.json"
+def _read_snapshot_meta(snap_path: Path) -> tuple[dict[str, Any], dict[str, bool]]:
+    """Inspect a local HuggingFace snapshot directory for config and weight layout."""
+    cfg: dict[str, Any] = {}
+    cfg_file = snap_path / "config.json"
     if cfg_file.is_file():
         try:
             cfg = json.loads(cfg_file.read_text(encoding="utf-8", errors="replace"))
-            model_type = str(cfg.get("model_type") or "").lower()
-            architectures = [str(a) for a in (cfg.get("architectures") or [])]
-            arch_joined = " ".join(architectures).lower()
-            if model_type in _STT_MODEL_TYPES:
-                return True, model_type
-            if any(k in arch_joined for k in ("whisper", "asr", "moonshine", "parakeet", "sensevoice", "voxtral", "wav2vec")):
-                return True, architectures[0]
-            arch_label = model_type or (architectures[0] if architectures else "")
-            if repo_id not in tracked_repos and arch_label:
-                return False, arch_label
         except Exception:
-            pass
+            cfg = {}
 
-    if repo_id in tracked_repos:
-        return True, arch_label or "stt"
-    if _STT_NAME_RE.search(repo_id):
-        return True, arch_label or "stt"
+    files = [p.name for p in snap_path.iterdir() if p.is_file()]
+    has_torch = any(
+        name.endswith((".safetensors", ".bin", ".pt", ".pth"))
+        for name in files
+    ) or "model.safetensors.index.json" in files or "pytorch_model.bin.index.json" in files
+    flags = {
+        "has_cfg": cfg_file.is_file(),
+        "has_torch_weights": has_torch,
+        "has_safetensors": any(name.endswith(".safetensors") for name in files) or "model.safetensors.index.json" in files,
+        "has_npz": any(name.endswith(".npz") for name in files),
+        "has_nemo": any(name.endswith(".nemo") for name in files),
+        "has_onnx": any(name.endswith(".onnx") for name in files),
+        "has_custom_py": any(name.startswith("modeling_") and name.endswith(".py") for name in files) or "transcribe.py" in files,
+    }
+    return cfg, flags
+
+
+def _is_mlx_quant_config(cfg: dict[str, Any]) -> bool:
+    quant = cfg.get("quantization") or cfg.get("quantization_config") or {}
+    return isinstance(quant, dict) and "bits" in quant and "group_size" in quant and "quant_method" not in quant
+
+
+def _detect_mlx_stt_arch(
+    repo_id: str,
+    snapshot_path: Path,
+    tracked_repos: set[str],
+    cfg: dict[str, Any] | None = None,
+    flags: dict[str, bool] | None = None,
+) -> tuple[bool, str]:
+    """Determine if a cached HF repo or local folder is genuinely compatible with mlx_audio.stt."""
+    if cfg is None or flags is None:
+        cfg, flags = _read_snapshot_meta(snapshot_path)
+
+    if not (flags["has_safetensors"] or flags["has_npz"]):
+        return False, ""
+    if flags["has_nemo"] and not flags["has_safetensors"]:
+        return False, ""
+
+    model_type = str(cfg.get("model_type") or "").lower()
+    architectures = [str(a) for a in (cfg.get("architectures") or [])]
+    arch_joined = " ".join(architectures).lower()
+    arch_label = model_type or (architectures[0] if architectures else "")
+
+    is_mlx_named = "mlx" in repo_id.lower()
+    is_mlx_quant = _is_mlx_quant_config(cfg) or flags["has_npz"]
+    has_custom_pt = bool(cfg.get("auto_map")) or flags["has_custom_py"]
+
+    # Custom PyTorch checkpoints (e.g. bosonai/higgs-audio-v3-8b-stt) without MLX conversion
+    # belong in the native `transformers` backend rather than `mlx_audio`.
+    if has_custom_pt and not (is_mlx_named or is_mlx_quant):
+        return False, arch_label
+
+    if is_mlx_named or is_mlx_quant:
+        if model_type in _STT_MODEL_TYPES or any(
+            k in arch_joined for k in ("whisper", "asr", "moonshine", "parakeet", "sensevoice", "voxtral", "wav2vec", "higgs")
+        ) or _STT_NAME_RE.search(repo_id) or repo_id in tracked_repos:
+            return True, arch_label or "mlx"
+        return False, arch_label
+
+    if model_type in _STT_MODEL_TYPES:
+        return True, model_type
+    if any(k in arch_joined for k in ("whisper", "asr", "moonshine", "parakeet", "sensevoice", "voxtral", "wav2vec")):
+        return True, architectures[0]
     return False, arch_label
 
 
-def list_local_mlx_models() -> list[dict[str, str]]:
-    """Return locally cached HuggingFace STT models + ~/.ytm_player/models/mlx folders."""
+def _detect_transformers_audio_arch(
+    repo_id: str,
+    snapshot_path: Path,
+    tracked_repos: set[str],
+    cfg: dict[str, Any] | None = None,
+    flags: dict[str, bool] | None = None,
+) -> tuple[bool, str]:
+    """Determine if a cached HF repo is a non-converted PyTorch/Transformers audio/STT model."""
+    if cfg is None or flags is None:
+        cfg, flags = _read_snapshot_meta(snapshot_path)
+
+    if not (flags["has_cfg"] and flags["has_torch_weights"]):
+        return False, ""
+    if "mlx" in repo_id.lower() or _is_mlx_quant_config(cfg) or (flags["has_npz"] and not flags["has_safetensors"]):
+        return False, ""
+
+    model_type = str(cfg.get("model_type") or "").lower()
+    architectures = [str(a) for a in (cfg.get("architectures") or [])]
+    arch_joined = " ".join(architectures).lower()
+    arch_label = model_type or (architectures[0] if architectures else "")
+
+    if model_type in _TRANSFORMERS_AUDIO_MODEL_TYPES:
+        return True, model_type
+    if any(
+        k in arch_joined
+        for k in (
+            "speechseq2seq",
+            "forctc",
+            "fortdt",
+            "whisper",
+            "asr",
+            "audio",
+            "speech",
+            "wav2vec",
+            "hubert",
+            "moonshine",
+            "parakeet",
+            "voxtral",
+            "higgsaudio",
+        )
+    ):
+        return True, arch_label or "transformers"
+    if repo_id in tracked_repos or _STT_NAME_RE.search(repo_id):
+        return True, arch_label or "transformers"
+    return False, arch_label
+
+
+def _list_local_hf_models(engine: str) -> list[dict[str, str]]:
+    """Scan HF cache and ~/.ytm_player/models/<subdir> for a HuggingFace-backed engine."""
     out: list[dict[str, str]] = []
     seen_ids: set[str] = set()
-    tracked = _load_tracked_stt_repos()
+    tracked = _load_tracked_stt_repos(engine)
+    detector = _detect_mlx_stt_arch if engine == "mlx_audio" else _detect_transformers_audio_arch
+    local_subdir = "mlx" if engine == "mlx_audio" else "transformers"
 
     try:
         cache_info = scan_cache_dir()
@@ -312,8 +466,9 @@ def list_local_mlx_models() -> list[dict[str, str]]:
             snap_path = Path(latest_rev.snapshot_path)
             if not snap_path.is_dir():
                 continue
-            is_stt, arch = _detect_mlx_stt_arch(repo.repo_id, snap_path, tracked)
-            if not is_stt:
+            cfg, flags = _read_snapshot_meta(snap_path)
+            ok, arch = detector(repo.repo_id, snap_path, tracked, cfg=cfg, flags=flags)
+            if not ok:
                 continue
             seen_ids.add(repo.repo_id)
             out.append(
@@ -322,15 +477,15 @@ def list_local_mlx_models() -> list[dict[str, str]]:
                     "name": f"{repo.repo_id}" + (f" [{arch}]" if arch else ""),
                     "path": str(snap_path),
                     "size": _fmt_bytes(repo.size_on_disk),
-                    "engine": "mlx_audio",
+                    "engine": engine,
                 }
             )
     except Exception:
         pass
 
-    mlx_dir = config.MODELS_DIR / "mlx"
-    if mlx_dir.is_dir():
-        for p in sorted(mlx_dir.iterdir()):
+    local_dir = config.MODELS_DIR / local_subdir
+    if local_dir.is_dir():
+        for p in sorted(local_dir.iterdir()):
             if not p.is_dir():
                 continue
             repo_id = p.name.replace("__", "/")
@@ -345,10 +500,20 @@ def list_local_mlx_models() -> list[dict[str, str]]:
                     "name": repo_id,
                     "path": str(p),
                     "size": _fmt_bytes(size_bytes),
-                    "engine": "mlx_audio",
+                    "engine": engine,
                 }
             )
     return out
+
+
+def list_local_mlx_models() -> list[dict[str, str]]:
+    """Return locally cached HuggingFace MLX STT models + ~/.ytm_player/models/mlx folders."""
+    return _list_local_hf_models("mlx_audio")
+
+
+def list_local_transformers_models() -> list[dict[str, str]]:
+    """Return locally cached non-converted HuggingFace Transformers audio/STT models."""
+    return _list_local_hf_models("transformers")
 
 
 def get_download_status() -> dict[str, Any]:
@@ -360,18 +525,22 @@ def get_transcribe_status() -> dict[str, Any]:
     """Report VRAM state, available local backends, per-backend models, and HF download state."""
     whisper_cli = _find_whisper_cli()
     mlx_py = _find_mlx_python()
+    tf_py = _find_transformers_python()
     whisper_models = list_local_whisper_models()
     mlx_models = list_local_mlx_models()
+    transformers_models = list_local_transformers_models()
     return {
         "whisper_cli": whisper_cli or "",
         "mlx_python": mlx_py or "",
+        "transformers_python": tf_py or "",
         "vram": get_vram_info(),
         "whisper_models": whisper_models,
         "mlx_models": mlx_models,
+        "transformers_models": transformers_models,
         "available_models": whisper_models,
         "download_job": get_download_status(),
         "disclaimer": (
-            "Local Only: Requires local model weights (GGML .bin or HF/MLX checkpoint) "
+            "Local Only: Requires local model weights (GGML .bin, MLX, or HF PyTorch checkpoint) "
             "and dedicated RAM / Apple Unified Memory (VRAM). Runs on your hardware with zero cloud APIs."
         ),
     }
@@ -484,8 +653,11 @@ def search_hf_models(
                             results.append(item)
         return _sort_hf_entries(results, sort_by)[:limit]
 
-    # engine == "mlx_audio"
-    installed_ids = {m["id"] for m in list_local_mlx_models()}
+    # engine in {"mlx_audio", "transformers"}
+    if engine not in _HF_ENGINES:
+        raise ValueError(f"Unsupported transcription engine: {engine!r}")
+
+    installed_ids = {m["id"] for m in _list_local_hf_models(engine)}
     hf_sort_map = {
         "downloads": "downloads",
         "trending": "trendingScore",
@@ -498,7 +670,8 @@ def search_hf_models(
     expand_fields = ["createdAt", "lastModified", "downloads", "pipeline_tag", "tags", "trendingScore"]
 
     raw_candidates: dict[str, tuple[Any, bool]] = {}
-    if "/" in q and " " not in q:
+    is_exact = "/" in q and " " not in q
+    if is_exact:
         try:
             exact = api.model_info(q, files_metadata=True)
             raw_candidates[exact.id] = (exact, True)
@@ -506,15 +679,30 @@ def search_hf_models(
             pass
 
     candidate_limit = min(24, max(limit, 18))
-    if not q:
-        queries_to_run: list[tuple[str, str | None]] = [
-            ("whisper", "mlx"),
-            ("Qwen3-ASR", "mlx"),
-            ("asr", "mlx"),
-            ("parakeet", "mlx"),
-        ]
+    if engine == "mlx_audio":
+        if not q:
+            queries_to_run: list[tuple[str | None, str | None]] = [
+                ("whisper", "mlx"),
+                ("Qwen3-ASR", "mlx"),
+                ("asr", "mlx"),
+                ("parakeet", "mlx"),
+            ]
+        else:
+            queries_to_run = [(q, "mlx"), (q, None)]
     else:
-        queries_to_run = [(q, "mlx"), (q, "automatic-speech-recognition"), (q, None)]
+        if not q:
+            queries_to_run = [
+                (None, "automatic-speech-recognition"),
+                ("whisper", "automatic-speech-recognition"),
+                ("higgs-audio", None),
+                ("asr", "audio-text-to-text"),
+            ]
+        else:
+            queries_to_run = [
+                (q, "automatic-speech-recognition"),
+                (q, "audio-text-to-text"),
+                (q, None),
+            ]
 
     for sq, flt in queries_to_run:
         try:
@@ -524,10 +712,23 @@ def search_hf_models(
                     continue
                 tags = list(getattr(m, "tags", None) or [])
                 ptag = getattr(m, "pipeline_tag", "") or ""
-                is_mlx = "mlx" in tags or "mlx" in rid.lower()
-                is_asr = ptag == "automatic-speech-recognition" or bool(_STT_NAME_RE.search(rid))
-                if not (is_mlx or is_asr):
-                    continue
+                low_rid = rid.lower()
+                is_mlx = "mlx" in tags or "mlx" in low_rid
+                is_ggml = "gguf" in tags or "ggml" in tags or "gguf" in low_rid or "ggml" in low_rid
+                is_asr = (
+                    ptag in {"automatic-speech-recognition", "audio-text-to-text", "any-to-any"}
+                    or (
+                        not ptag
+                        and bool(_STT_NAME_RE.search(rid))
+                        and "tokenizer" not in low_rid
+                    )
+                )
+                if engine == "mlx_audio":
+                    if not (is_mlx and (is_asr or bool(q))):
+                        continue
+                else:
+                    if is_mlx or is_ggml or not is_asr:
+                        continue
                 raw_candidates[rid] = (m, flt is not None)
         except Exception:
             continue
@@ -539,7 +740,8 @@ def search_hf_models(
         rid = m.id
         tags = list(getattr(m, "tags", None) or [])
         ptag = getattr(m, "pipeline_tag", "") or ""
-        is_mlx = "mlx" in tags or "mlx" in rid.lower()
+        low_rid = rid.lower()
+        is_mlx = "mlx" in tags or "mlx" in low_rid
         dl_count = int(getattr(m, "downloads", 0) or 0)
         trend_score = float(getattr(m, "trending_score", 0) or 0)
         created_at = getattr(m, "created_at", None)
@@ -562,7 +764,10 @@ def search_hf_models(
 
         cre_s = _fmt_date(created_at)
         upd_s = _fmt_date(last_modified)
-        badge = "MLX" if is_mlx else (ptag or "HF")
+        if engine == "mlx_audio":
+            badge = "MLX" if is_mlx else "Non-MLX (try Transformers)"
+        else:
+            badge = "MLX (try mlx-audio)" if is_mlx else (ptag or "Transformers")
         sz_str = _fmt_bytes(size_bytes) if size_bytes > 0 else "? size"
         meta_parts = [sz_str, f"↓{dl_count:,}"]
         if upd_s:
@@ -572,7 +777,7 @@ def search_hf_models(
         meta_parts.append(badge)
 
         return {
-            "engine": "mlx_audio",
+            "engine": engine,
             "repo_id": rid,
             "filename": "",
             "label": rid,
@@ -593,7 +798,7 @@ def search_hf_models(
         entries = list(pool.map(_enrich_repo, list(raw_candidates.values())[:candidate_limit]))
 
     # Keep exact `owner/repo` lookup pinned first when typed explicitly
-    if "/" in q and " " not in q:
+    if is_exact:
         exact_items = [e for e in entries if e["repo_id"].lower() == q.lower()]
         rest = _sort_hf_entries([e for e in entries if e["repo_id"].lower() != q.lower()], sort_by)
         return (exact_items + rest)[:limit]
@@ -613,7 +818,7 @@ def _cleanup_canceled_download(engine: str, repo_id: str, tmp_path: str, existed
         p = Path(tmp_path)
         if p.is_file():
             p.unlink(missing_ok=True)
-    if engine == "mlx_audio" and repo_id:
+    if engine in _HF_ENGINES and repo_id:
         repo_dir, lock_dir = _hf_cache_paths(repo_id)
         if lock_dir.exists():
             shutil.rmtree(lock_dir, ignore_errors=True)
@@ -687,7 +892,7 @@ def _download_worker(repo_id: str, engine: str, filename: str, existed_before: b
             )
             return
 
-        # engine == "mlx_audio": spawn cancelable subprocess using HuggingFace snapshot_download
+        # engine in {"mlx_audio", "transformers"}: cancelable HF snapshot_download subprocess
         repo_dir, _ = _hf_cache_paths(repo_id)
         proc = subprocess.Popen(
             [
@@ -725,12 +930,13 @@ def _download_worker(repo_id: str, engine: str, filename: str, existed_before: b
         if rc != 0:
             raise RuntimeError(out_text.splitlines()[-1] if out_text else f"snapshot_download exited with {rc}")
 
-        _record_tracked_stt_repo(repo_id)
+        _record_tracked_stt_repo(repo_id, engine=engine)
+        label = "MLX" if engine == "mlx_audio" else "Transformers"
         _set_dl_state(
             status="ready",
             model_id=repo_id,
             progress=100.0,
-            message=f"MLX model cached: {repo_id}",
+            message=f"{label} model cached: {repo_id}",
         )
     except InterruptedError:
         _cleanup_canceled_download(engine, repo_id, _DL_STATE.get("tmp_path", ""), existed_before)
@@ -743,13 +949,13 @@ def _download_worker(repo_id: str, engine: str, filename: str, existed_before: b
 
 
 def start_model_download(repo_id: str, engine: str = "whisper_cpp", filename: str = "") -> dict[str, Any]:
-    """Start downloading an HF STT model (`.bin` for whisper_cpp or repo snapshot for mlx_audio) in the background."""
+    """Start downloading an HF STT model (`.bin` for whisper_cpp or repo snapshot for MLX/Transformers)."""
     repo_id = repo_id.strip()
     if not repo_id:
         raise ValueError("repo_id is required.")
 
     existed_before = False
-    if engine == "mlx_audio":
+    if engine in _HF_ENGINES:
         repo_dir, _ = _hf_cache_paths(repo_id)
         existed_before = (repo_dir / "snapshots").is_dir() and any((repo_dir / "snapshots").iterdir())
 
@@ -837,13 +1043,29 @@ def _srt_to_lrc(srt_text: str) -> tuple[str, str]:
     return "\n".join(lrc_lines), "\n".join(plain_lines)
 
 
-def _resolve_mlx_model_arg(model_id_or_path: str) -> tuple[str, str]:
-    """Resolve a local MLX model selector value to `(display_label, cli_model_path)`."""
-    installed = list_local_mlx_models()
+def _segments_to_lrc(segments: list[dict[str, Any]]) -> str:
+    """Convert timed segment dicts `{start, end, text}` into `[mm:ss.xx]` LRC lines."""
+    lines: list[str] = []
+    for seg in segments:
+        txt = str(seg.get("text") or "").strip()
+        start = seg.get("start")
+        if not txt or start is None:
+            continue
+        total_cs = max(0, int(round(float(start) * 100)))
+        total_secs, cs = divmod(total_cs, 100)
+        mm, ss = divmod(total_secs, 60)
+        lines.append(f"[{mm:02d}:{ss:02d}.{cs:02d}] {txt}")
+    return "\n".join(lines)
+
+
+def _resolve_hf_model_arg(model_id_or_path: str, engine: str) -> tuple[str, str]:
+    """Resolve a local HF model selector value to `(display_label, local_snapshot_path)`."""
+    installed = _list_local_hf_models(engine)
+    label = "MLX STT" if engine == "mlx_audio" else "Transformers audio"
     if not model_id_or_path.strip():
         if not installed:
             raise FileNotFoundError(
-                "No local MLX STT model found in HuggingFace cache. Search & download a model first."
+                f"No local {label} model found in HuggingFace cache. Search & download a model first."
             )
         return installed[0]["id"], installed[0]["path"]
 
@@ -855,8 +1077,18 @@ def _resolve_mlx_model_arg(model_id_or_path: str) -> tuple[str, str]:
     if p.exists():
         return p.name, str(p)
     raise FileNotFoundError(
-        f"MLX model {model_id_or_path!r} is not downloaded locally. Download it from Search HF Repos first."
+        f"{label} model {model_id_or_path!r} is not downloaded locally. Download it from Search HF Repos first."
     )
+
+
+def _convert_to_wav_16k(audio_src: Path, wav_16k: Path) -> None:
+    ff = subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-i", str(audio_src), "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav_16k)],
+        capture_output=True,
+        text=True,
+    )
+    if ff.returncode != 0:
+        raise RuntimeError(f"ffmpeg WAV conversion failed: {ff.stderr.strip()}")
 
 
 def transcribe_audio(
@@ -870,7 +1102,7 @@ def transcribe_audio(
     model_path_or_id: str = "",
     language: str = "auto",
 ) -> dict[str, Any]:
-    """Transcribe a local or remote audio track using whisper-cli or mlx_audio."""
+    """Transcribe a local or remote audio track using whisper-cli, mlx_audio, or HF transformers."""
     local_row = db.get_track(track_id) if track_id else None
     local_path = local_row.get("local_path", "") if local_row else ""
     if not local_path and video_id:
@@ -885,7 +1117,7 @@ def transcribe_audio(
         else:
             dl_vid = video_id
             dl_url = f"https://music.youtube.com/watch?v={video_id}" if video_id else source_url
-            if source_kind == "sp" and not video_id and match_query:
+            if source_kind in {"sp", "am"} and not video_id and match_query:
                 matched = ytm_service.resolve_spotify_match(match_query, duration_sec)
                 dl_vid = matched["video_id"]
                 dl_url = f"https://music.youtube.com/watch?v={dl_vid}" if dl_vid else matched["source_url"]
@@ -909,7 +1141,7 @@ def transcribe_audio(
             mlx_py = _find_mlx_python()
             if not mlx_py:
                 raise RuntimeError("mlx_audio.stt is not available on system python3.")
-            display_name, cli_model = _resolve_mlx_model_arg(model_path_or_id)
+            display_name, cli_model = _resolve_hf_model_arg(model_path_or_id, engine="mlx_audio")
             out_prefix = td_path / "mlx_out"
             base_cmd = [
                 mlx_py,
@@ -949,6 +1181,38 @@ def transcribe_audio(
             lrc_text, plain_text = _srt_to_lrc(srt_file.read_text(encoding="utf-8", errors="replace"))
             return {"engine": "mlx_audio", "model": display_name, "lrc_text": lrc_text, "plain_text": plain_text}
 
+        if engine == "transformers":
+            tf_py = _find_transformers_python()
+            if not tf_py:
+                raise RuntimeError("`transformers` + `torch` are not available on system python3.")
+            display_name, model_dir = _resolve_hf_model_arg(model_path_or_id, engine="transformers")
+            wav_16k = td_path / "audio_16k.wav"
+            _convert_to_wav_16k(audio_src, wav_16k)
+            out_json = td_path / "tf_out.json"
+            cmd = [
+                tf_py,
+                str(_RUNNER_PATH),
+                "--model-dir",
+                model_dir,
+                "--audio",
+                str(wav_16k),
+                "--language",
+                language or "auto",
+                "--out-json",
+                str(out_json),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            if res.returncode != 0 or not out_json.is_file():
+                err_txt = (res.stderr or "").strip() or (res.stdout or "").strip() or "unknown error"
+                raise RuntimeError(f"transformers transcription failed: {err_txt.splitlines()[-1] if len(err_txt) > 600 else err_txt}")
+            payload = json.loads(out_json.read_text(encoding="utf-8"))
+            lrc_text = _segments_to_lrc(payload.get("segments") or [])
+            plain_text = str(payload.get("text") or "").strip()
+            return {"engine": "transformers", "model": display_name, "lrc_text": lrc_text, "plain_text": plain_text}
+
+        if engine != "whisper_cpp":
+            raise ValueError(f"Unsupported transcription engine: {engine!r}")
+
         # Default: whisper.cpp (`whisper-cli`)
         whisper_cli = _find_whisper_cli()
         if not whisper_cli:
@@ -963,13 +1227,7 @@ def transcribe_audio(
             model_file = Path(installed[0]["path"])
 
         wav_16k = td_path / "audio_16k.wav"
-        ff = subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-i", str(audio_src), "-vn", "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", str(wav_16k)],
-            capture_output=True,
-            text=True,
-        )
-        if ff.returncode != 0:
-            raise RuntimeError(f"ffmpeg WAV conversion failed: {ff.stderr.strip()}")
+        _convert_to_wav_16k(audio_src, wav_16k)
 
         out_prefix = td_path / "whisper_out"
         wcmd = [

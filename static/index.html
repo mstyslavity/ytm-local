@@ -23,6 +23,7 @@
         <button class="nav-btn" data-view="playlist">Playlist / URL</button>
         <button class="nav-btn" data-view="saved">Mixed Playlists</button>
         <button class="nav-btn" data-view="ytm-lib">My YTM Library</button>
+        <button class="nav-btn" data-view="apple-lib">My Apple Music</button>
         <button class="nav-btn" data-view="local">Local VLC Library</button>
         <button class="nav-btn" data-view="downloads">
           Downloads <span id="dl-badge" class="badge hidden">0</span>
@@ -33,6 +34,7 @@
 
       <div class="sidebar-footer">
         <div id="auth-pill" class="status-pill offline">YTM: Public Mode</div>
+        <div id="apple-auth-pill" class="status-pill offline">Apple: Public/Import</div>
       </div>
     </aside>
 
@@ -47,6 +49,7 @@
               <option value="ytm">YouTube Music</option>
               <option value="soundcloud">SoundCloud</option>
               <option value="spotify">Spotify (Match)</option>
+              <option value="apple_music">Apple Music (Match)</option>
               <option value="youtube">YouTube</option>
               <option value="bandcamp">Bandcamp (URL / Artist)</option>
             </select>
@@ -62,7 +65,7 @@
           </form>
         </div>
         <div id="search-results" class="track-list empty-hint">
-          Search across YouTube Music, SoundCloud, Spotify (auto-matched to clean audio), YouTube, or paste any Bandcamp / SoundCloud / Spotify / YTM link directly.
+          Search across YouTube Music, SoundCloud, Spotify, Apple Music (auto-matched to clean audio), YouTube, or paste any Bandcamp / SoundCloud / Spotify / Apple Music / YTM link directly.
         </div>
       </section>
 
@@ -77,11 +80,11 @@
         <div class="view-header">
           <div>
             <h1 id="pl-title">Import Playlist or URL</h1>
-            <div id="pl-subtitle" class="muted">Paste any YouTube Music, SoundCloud, Bandcamp, or Spotify track/album/playlist link.</div>
+            <div id="pl-subtitle" class="muted">Paste any YouTube Music, Apple Music, SoundCloud, Bandcamp, or Spotify track/album/playlist link.</div>
           </div>
           <div class="row-gap">
             <form id="pl-form" class="search-bar">
-              <input id="pl-input" type="text" placeholder="Bandcamp / SoundCloud / Spotify / YTM URL or ID" />
+              <input id="pl-input" type="text" placeholder="Apple Music / Spotify / Bandcamp / SoundCloud / YTM URL or ID" />
               <button type="submit" class="btn primary">Load</button>
             </form>
             <button id="pl-sync-all" class="btn accent hidden">Sync All to VLC Folder</button>
@@ -102,6 +105,40 @@
           <button id="ytm-lib-refresh" class="btn">Refresh</button>
         </div>
         <div id="ytm-lib-content" class="track-list"></div>
+      </section>
+
+      <!-- My Apple Music View -->
+      <section id="view-apple-lib" class="view">
+        <div class="view-header">
+          <div>
+            <h1>My Apple Music Library &amp; Exports</h1>
+            <div class="muted">
+              Browse private Apple Music cloud playlists &amp; songs, or import exported
+              <code>.xml</code> / <code>.txt</code> / <code>.m3u8</code> files (works even without an active Apple Music subscription).
+            </div>
+          </div>
+          <button id="apple-lib-refresh" class="btn">Refresh Cloud Library</button>
+        </div>
+
+        <form id="apple-export-form" class="card" style="margin-bottom:16px">
+          <h2>Import Exported Apple Music / iTunes Playlists</h2>
+          <p class="muted">
+            In Apple Music / iTunes desktop: <code>File &rarr; Library &rarr; Export Library...</code> (<code>.xml</code>, imports all playlists at once) or
+            <code>File &rarr; Library &rarr; Export Playlist...</code> (<code>.txt</code> or <code>.m3u8</code>).
+          </p>
+          <div class="row-gap">
+            <input id="apple-export-file" type="file" accept=".xml,.plist,.txt,.m3u,.m3u8" />
+            <button id="apple-export-btn" type="submit" class="btn primary">Import File</button>
+          </div>
+          <label class="checkbox-row">
+            <input id="apple-export-save" type="checkbox" checked />
+            <span>Save imported playlists directly to <strong>Mixed Playlists</strong></span>
+          </label>
+          <div id="apple-export-msg" class="muted"></div>
+          <div id="apple-import-results" class="track-list"></div>
+        </form>
+
+        <div id="apple-lib-content" class="track-list"></div>
       </section>
 
       <!-- Local VLC Library View -->
@@ -137,7 +174,7 @@
         <div class="view-header">
           <div>
             <h1 id="saved-title">Saved Mixed Playlists</h1>
-            <div id="saved-subtitle" class="muted">Cross-source playlists persisted in SQLite — mix YTM, Spotify, SoundCloud, Bandcamp &amp; local tracks.</div>
+            <div id="saved-subtitle" class="muted">Cross-source playlists persisted in SQLite — mix YTM, Apple Music, Spotify, SoundCloud, Bandcamp &amp; local tracks.</div>
           </div>
           <div class="row-gap" id="saved-actions">
             <button id="saved-new-btn" class="btn primary">+ New Playlist</button>
@@ -232,6 +269,23 @@
               <button id="auth-clear-btn" class="btn danger">Disconnect</button>
             </div>
             <div id="auth-msg" class="muted"></div>
+          </div>
+
+          <div class="card">
+            <h2>Connect Your Apple Music Account (Optional)</h2>
+            <p class="muted">
+              Needed only for private Apple Music cloud playlists &amp; Library Songs (public Apple Music playlist URLs and
+              <code>.xml</code> / <code>.txt</code> / <code>.m3u8</code> exports work without connecting). Open
+              <code>music.apple.com</code> signed in &rarr; DevTools &rarr; Network &rarr; select a request to
+              <code>amp-api.music.apple.com</code> &rarr; copy Request Headers containing
+              <code>Authorization: Bearer ...</code> and <code>Media-User-Token: ...</code> (or <code>Music-User-Token</code>), paste below:
+            </p>
+            <textarea id="apple-auth-headers" rows="7" placeholder="Authorization: Bearer ...&#10;Media-User-Token: ..."></textarea>
+            <div class="row-gap">
+              <button id="apple-auth-save-btn" class="btn primary">Connect Apple Music</button>
+              <button id="apple-auth-clear-btn" class="btn danger">Disconnect</button>
+            </div>
+            <div id="apple-auth-msg" class="muted"></div>
           </div>
         </div>
       </section>
@@ -478,10 +532,10 @@
         </div>
       </div>
 
-      <!-- Local Transcription Tab (whisper.cpp / mlx_audio + HF Hub) -->
+      <!-- Local Transcription Tab (whisper.cpp / mlx_audio / transformers + HF Hub) -->
       <div id="ltab-transcribe" class="ltab">
         <div class="disclaimer-box small">
-          <strong>Local Only:</strong> Runs 100% locally on Metal / Apple Silicon with zero cloud APIs. Large unquantized Whisper / Qwen3-ASR checkpoints require multi-GB disk downloads and sufficient RAM / wired GPU memory.
+          <strong>Local Only:</strong> Runs 100% locally on Metal / Apple Silicon (GGML, MLX, or PyTorch MPS/CPU via <code>transformers</code>) with zero cloud APIs. Large checkpoints require multi-GB disk downloads and sufficient RAM / wired GPU memory.
         </div>
 
         <!-- 0. Apple Silicon Wired GPU RAM Allocation -->
@@ -505,6 +559,7 @@
             <select id="tr-engine" class="small">
               <option value="whisper_cpp">whisper.cpp (Metal)</option>
               <option value="mlx_audio">mlx-audio (Apple MLX)</option>
+              <option value="transformers">transformers (HF PyTorch / MPS)</option>
             </select>
           </label>
           <label class="fx-row">
