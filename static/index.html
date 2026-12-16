@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>YTM Local — Multi-Source Player, VLC Sync &amp; EQ</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Left Navigation -->
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-dot"></div>
+        <div>
+          <div class="brand-title">YTM Local</div>
+          <div class="brand-sub">Multi-Source &middot; VLC &middot; EQ</div>
+        </div>
+      </div>
+
+      <nav class="nav">
+        <button class="nav-btn active" data-view="search">Search</button>
+        <button class="nav-btn" data-view="playlist">Playlist / URL</button>
+        <button class="nav-btn" data-view="ytm-lib">My YTM Library</button>
+        <button class="nav-btn" data-view="local">Local VLC Library</button>
+        <button class="nav-btn" data-view="downloads">
+          Downloads <span id="dl-badge" class="badge hidden">0</span>
+        </button>
+        <button class="nav-btn" data-view="queue">Queue <span id="q-badge" class="badge hidden">0</span></button>
+        <button class="nav-btn" data-view="settings">Settings &amp; Auth</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div id="auth-pill" class="status-pill offline">YTM: Public Mode</div>
+      </div>
+    </aside>
+
+    <!-- Main Content -->
+    <main class="main-pane">
+      <!-- Search View -->
+      <section id="view-search" class="view active">
+        <div class="view-header">
+          <h1>Search Music</h1>
+          <form id="search-form" class="search-bar">
+            <select id="search-source" title="Search Source">
+              <option value="ytm">YouTube Music</option>
+              <option value="soundcloud">SoundCloud</option>
+              <option value="spotify">Spotify (Match)</option>
+              <option value="youtube">YouTube</option>
+              <option value="bandcamp">Bandcamp (URL / Artist)</option>
+            </select>
+            <input id="search-input" type="search" placeholder="Search songs, artists, albums, or paste any URL..." autocomplete="off" />
+            <select id="search-filter" title="Filter">
+              <option value="songs">Songs</option>
+              <option value="artists">Artists</option>
+              <option value="albums">Albums</option>
+              <option value="playlists">Playlists</option>
+              <option value="videos">Videos</option>
+            </select>
+            <button type="submit" class="btn primary">Search</button>
+          </form>
+        </div>
+        <div id="search-results" class="track-list empty-hint">
+          Search across YouTube Music, SoundCloud, Spotify (auto-matched to clean audio), YouTube, or paste any Bandcamp / SoundCloud / Spotify / YTM link directly.
+        </div>
+      </section>
+
+      <!-- Artist View -->
+      <section id="view-artist" class="view">
+        <div class="artist-hero" id="artist-hero"></div>
+        <div id="artist-content" class="track-list"></div>
+      </section>
+
+      <!-- Playlist / URL View -->
+      <section id="view-playlist" class="view">
+        <div class="view-header">
+          <div>
+            <h1 id="pl-title">Import Playlist or URL</h1>
+            <div id="pl-subtitle" class="muted">Paste any YouTube Music, SoundCloud, Bandcamp, or Spotify track/album/playlist link.</div>
+          </div>
+          <div class="row-gap">
+            <form id="pl-form" class="search-bar">
+              <input id="pl-input" type="text" placeholder="Bandcamp / SoundCloud / Spotify / YTM URL or ID" />
+              <button type="submit" class="btn primary">Load</button>
+            </form>
+            <button id="pl-sync-all" class="btn accent hidden">Sync All to VLC Folder</button>
+            <button id="pl-play-all" class="btn hidden">Play All</button>
+          </div>
+        </div>
+        <div id="pl-collections" class="track-list"></div>
+        <div id="pl-tracks" class="track-list empty-hint">No URL or playlist loaded yet.</div>
+      </section>
+
+      <!-- My YTM Library View -->
+      <section id="view-ytm-lib" class="view">
+        <div class="view-header">
+          <div>
+            <h1>My YouTube Music Library</h1>
+            <div class="muted">Your private playlists &amp; liked songs (requires YTM request headers in Settings).</div>
+          </div>
+          <button id="ytm-lib-refresh" class="btn">Refresh</button>
+        </div>
+        <div id="ytm-lib-content" class="track-list"></div>
+      </section>
+
+      <!-- Local VLC Library View -->
+      <section id="view-local" class="view">
+        <div class="view-header">
+          <div>
+            <h1>Local VLC Library</h1>
+            <div id="local-subtitle" class="muted">Local audio files ready for VLC + timed .lrc sidecars.</div>
+          </div>
+          <div class="row-gap">
+            <input id="local-filter" type="search" placeholder="Filter local tracks..." />
+            <button id="add-folder-btn" class="btn">+ Add Folder</button>
+            <button id="scan-local-btn" class="btn primary">Rescan</button>
+          </div>
+        </div>
+        <div id="local-tracks" class="track-list"></div>
+      </section>
+
+      <!-- Downloads View -->
+      <section id="view-downloads" class="view">
+        <div class="view-header">
+          <div>
+            <h1>Downloads &amp; VLC Exporter</h1>
+            <div class="muted">Converts audio, embeds cover art &amp; tags, and writes .lrc sidecar files.</div>
+          </div>
+          <button id="dl-refresh-btn" class="btn">Refresh</button>
+        </div>
+        <div id="dl-list" class="track-list"></div>
+      </section>
+
+      <!-- Queue View -->
+      <section id="view-queue" class="view">
+        <div class="view-header">
+          <h1>Up Next Queue</h1>
+          <button id="q-clear-btn" class="btn">Clear Queue</button>
+        </div>
+        <div id="q-list" class="track-list"></div>
+      </section>
+
+      <!-- Settings & Auth View -->
+      <section id="view-settings" class="view">
+        <div class="view-header">
+          <h1>Settings &amp; YTM Auth</h1>
+        </div>
+        <div class="settings-grid">
+          <form id="settings-form" class="card">
+            <h2>Export &amp; Library Settings</h2>
+            <label>
+              <span>Download Folder (VLC library root)</span>
+              <input id="set-download-dir" type="text" required />
+            </label>
+            <label>
+              <span>Extra Local Folders (one path per line)</span>
+              <textarea id="set-extra-dirs" rows="3" placeholder="~/Music/Albums"></textarea>
+            </label>
+            <div class="two-col">
+              <label>
+                <span>VLC Output Format</span>
+                <select id="set-format">
+                  <option value="m4a">M4A (AAC)</option>
+                  <option value="mp3">MP3 (ID3v2.3 + SYLT)</option>
+                  <option value="opus">OPUS</option>
+                  <option value="flac">FLAC (Lossless)</option>
+                </select>
+              </label>
+              <label>
+                <span>Audio Bitrate</span>
+                <select id="set-quality">
+                  <option value="128k">128 kbps</option>
+                  <option value="192k">192 kbps</option>
+                  <option value="256k">256 kbps</option>
+                  <option value="320k">320 kbps</option>
+                </select>
+              </label>
+            </div>
+            <label class="checkbox-row">
+              <input id="set-lrc" type="checkbox" />
+              <span>Write adjacent <code>.lrc</code> sidecar file for VLC</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="set-embed-lyr" type="checkbox" />
+              <span>Embed lyrics inside audio metadata tags</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="set-loudnorm" type="checkbox" />
+              <span>Normalize loudness (<code>-14 LUFS</code>) when exporting for VLC</span>
+            </label>
+            <button type="submit" class="btn primary">Save Settings</button>
+            <div id="settings-msg" class="muted"></div>
+          </form>
+
+          <div class="card">
+            <h2>Connect Your YouTube Music Account (Optional)</h2>
+            <p class="muted">
+              Needed only for private playlists &amp; Liked Songs. Open
+              <code>music.youtube.com</code> logged in &rarr; DevTools &rarr; Network &rarr;
+              copy Request Headers from any authenticated request (containing <code>Cookie:</code> and
+              <code>x-goog-authuser</code>), paste below:
+            </p>
+            <textarea id="auth-headers" rows="7" placeholder="Cookie: ...&#10;x-goog-authuser: 0&#10;..."></textarea>
+            <div class="row-gap">
+              <button id="auth-save-btn" class="btn primary">Connect Headers</button>
+              <button id="auth-clear-btn" class="btn danger">Disconnect</button>
+            </div>
+            <div id="auth-msg" class="muted"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Right Panel: Synced Lyrics & Audio FX Studio -->
+    <aside id="lyrics-panel" class="lyrics-panel">
+      <div class="lyrics-header">
+        <div>
+          <div id="lyr-track-title" class="lyr-title">Studio Panel</div>
+          <div id="lyr-track-meta" class="muted small">Play a track for lyrics &amp; live EQ</div>
+        </div>
+        <div class="row-gap">
+          <span id="lyr-source-badge" class="pill">-</span>
+          <button id="lyr-refetch-btn" class="btn small" title="Refetch from LRCLIB / YTM">Refetch</button>
+        </div>
+      </div>
+
+      <div class="tabs">
+        <button class="tab-btn active" data-ltab="view">Lyrics</button>
+        <button class="tab-btn" data-ltab="edit">Tap-Sync</button>
+        <button class="tab-btn" data-ltab="fx">Audio FX</button>
+      </div>
+
+      <!-- Synced Lyrics Display -->
+      <div id="ltab-view" class="ltab active">
+        <div id="lyr-scroll" class="lyr-scroll">
+          <div class="empty-hint">No track playing.</div>
+        </div>
+        <div class="nudge-bar">
+          <span class="small muted">Offset: <strong id="offset-val">0.0s</strong></span>
+          <div class="row-gap">
+            <button class="btn small nudge-btn" data-delta="-500">-0.5s</button>
+            <button class="btn small nudge-btn" data-delta="-100">-0.1s</button>
+            <button class="btn small nudge-btn" data-delta="100">+0.1s</button>
+            <button class="btn small nudge-btn" data-delta="500">+0.5s</button>
+            <button id="save-offset-btn" class="btn small primary">Save Offset</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tap-to-Sync & Manual Editor -->
+      <div id="ltab-edit" class="ltab">
+        <div class="tap-controls">
+          <button id="tap-start-btn" class="btn small accent">Start Tap-Sync</button>
+          <button id="tap-stamp-btn" class="btn small primary hidden">Stamp Line (Space)</button>
+          <button id="tap-stop-btn" class="btn small hidden">Stop</button>
+          <span id="tap-status" class="small muted"></span>
+        </div>
+        <div id="tap-preview" class="tap-preview hidden">
+          <div class="small muted">Next line to stamp:</div>
+          <div id="tap-cur-line" class="tap-cur-line"></div>
+        </div>
+        <textarea id="lyr-editor" class="lyr-editor" placeholder="Paste plain lyrics or [mm:ss.xx] LRC lines here..."></textarea>
+        <div class="row-gap space-between">
+          <span id="lyr-save-msg" class="small muted"></span>
+          <button id="lyr-save-btn" class="btn primary small">Save &amp; Embed for VLC</button>
+        </div>
+      </div>
+
+      <!-- Live Web Audio EQ & FX Studio -->
+      <div id="ltab-fx" class="ltab">
+        <canvas id="fx-spectrum" class="fx-spectrum" width="330" height="72"></canvas>
+
+        <div class="row-gap space-between">
+          <label class="checkbox-row small">
+            <input id="fx-eq-on" type="checkbox" checked />
+            <span>10-Band EQ Active</span>
+          </label>
+          <select id="fx-preset" class="small">
+            <option value="flat">Flat</option>
+            <option value="cinema">Hans Zimmer / Cinema</option>
+            <option value="bass">Bass Boost</option>
+            <option value="vocal">Vocal Clarity</option>
+            <option value="electronic">Electronic</option>
+            <option value="night">Late Night</option>
+            <option value="custom">Custom</option>
+          </select>
+        </div>
+
+        <div id="fx-eq-bands" class="eq-grid"></div>
+
+        <div class="fx-controls">
+          <label class="fx-row">
+            <span>Preamp (<strong id="fx-preamp-val">0 dB</strong>)</span>
+            <input id="fx-preamp" type="range" min="-6" max="6" step="0.5" value="0" />
+          </label>
+          <label class="fx-row">
+            <span>Balance (<strong id="fx-pan-val">Center</strong>)</span>
+            <input id="fx-pan" type="range" min="-1" max="1" step="0.05" value="0" />
+          </label>
+          <label class="fx-row">
+            <span>Speed (<strong id="fx-speed-val">1.00x</strong>)</span>
+            <input id="fx-speed" type="range" min="0.5" max="2.0" step="0.05" value="1.0" />
+          </label>
+          <div class="row-gap space-between">
+            <label class="checkbox-row small">
+              <input id="fx-comp" type="checkbox" />
+              <span>Night Compressor</span>
+            </label>
+            <label class="row-gap small">
+              <span class="muted">Sleep:</span>
+              <select id="fx-sleep">
+                <option value="0">Off</option>
+                <option value="15">15 min</option>
+                <option value="30">30 min</option>
+                <option value="45">45 min</option>
+                <option value="60">60 min</option>
+              </select>
+            </label>
+          </div>
+          <div id="fx-sleep-status" class="small muted"></div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Bottom Persistent Player -->
+  <footer class="player-bar">
+    <div class="now-playing">
+      <img id="np-art" class="np-art" src="" alt="" />
+      <div class="np-text">
+        <div id="np-title" class="np-title">Nothing playing</div>
+        <div id="np-artist" class="np-artist muted">Select a track to play</div>
+      </div>
+      <span id="np-mode-badge" class="pill hidden">STREAM</span>
+    </div>
+
+    <div class="player-center">
+      <div class="transport">
+        <button id="btn-shuffle" class="icon-btn" title="Shuffle">Shuf</button>
+        <button id="btn-prev" class="icon-btn" title="Previous">&laquo;</button>
+        <button id="btn-play" class="play-btn" title="Play / Pause">&#9654;</button>
+        <button id="btn-next" class="icon-btn" title="Next">&raquo;</button>
+        <button id="btn-repeat" class="icon-btn" title="Repeat">Rep</button>
+      </div>
+      <div class="scrubber-row">
+        <span id="time-cur" class="time">0:00</span>
+        <input id="seek-bar" type="range" min="0" max="1000" value="0" />
+        <span id="time-dur" class="time">0:00</span>
+      </div>
+    </div>
+
+    <div class="player-right">
+      <button id="np-fx-btn" class="btn small accent" title="Open Audio EQ & FX">EQ</button>
+      <button id="np-dl-btn" class="btn small hidden">Save for VLC</button>
+      <label class="vol-wrap">
+        <span class="small muted">Vol</span>
+        <input id="vol-bar" type="range" min="0" max="1" step="0.02" value="0.9" />
+      </label>
+    </div>
+
+    <audio id="audio-el" preload="metadata" crossorigin="anonymous"></audio>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

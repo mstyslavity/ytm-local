@@ -1,0 +1,481 @@
+"""FastAPI server for Multi-Source Audio Player, VLC exporter, and synced lyrics studio."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import mimetypes
+import threading
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import httpx
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import config, db, lyrics_service, media_tags, sources_service, ytm_service
+
+_STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+_DOWNLOAD_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+_POOL_LOCK = threading.Lock()
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    config.ensure_dirs()
+    db.init_db()
+    yield
+
+
+app = FastAPI(title="YTM Local Player", version="0.2.0", lifespan=lifespan)
+
+
+class SettingsPatch(BaseModel):
+    download_dir: str | None = None
+    extra_local_dirs: list[str] | None = None
+    audio_format: str | None = None
+    audio_quality: str | None = None
+    write_lrc_sidecar: bool | None = None
+    embed_lyrics: bool | None = None
+    loudnorm_export: bool | None = None
+
+
+class AuthPayload(BaseModel):
+    headers_raw: str
+
+
+class DownloadTrackRequest(BaseModel):
+    id: str = ""
+    video_id: str = ""
+    source_url: str = ""
+    source_kind: str = "ytm"
+    match_query: str = ""
+    title: str
+    artist: str
+    album: str = ""
+    duration_sec: float = 0.0
+    thumbnail_url: str = ""
+    playlist_name: str = ""
+    track_num: int | None = None
+    total_tracks: int | None = None
+
+
+class DownloadPlaylistRequest(BaseModel):
+    playlist_name: str
+    tracks: list[DownloadTrackRequest]
+
+
+class SaveLyricsRequest(BaseModel):
+    track_id: str | None = None
+    video_id: str | None = None
+    title: str
+    artist: str
+    lrc_text: str = ""
+    plain_text: str = ""
+    offset_ms: int = 0
+    bake_offset: bool = True
+    source: str = "manual"
+
+
+class AddFolderRequest(BaseModel):
+    path: str
+
+
+@app.get("/api/health")
+def health() -> dict[str, Any]:
+    return {"ok": True, "authenticated": ytm_service.is_authenticated()}
+
+
+@app.get("/api/settings")
+def get_settings() -> dict[str, Any]:
+    return config.load_settings()
+
+
+@app.post("/api/settings")
+def update_settings(patch: SettingsPatch) -> dict[str, Any]:
+    data = {k: v for k, v in patch.model_dump().items() if v is not None}
+    try:
+        return config.save_settings(data)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/auth/status")
+def auth_status() -> dict[str, bool]:
+    return {"authenticated": ytm_service.is_authenticated()}
+
+
+@app.post("/api/auth")
+def set_auth(payload: AuthPayload) -> dict[str, Any]:
+    if not payload.headers_raw.strip():
+        raise HTTPException(status_code=400, detail="Paste raw HTTP request headers from music.youtube.com.")
+    try:
+        return ytm_service.save_auth_headers(payload.headers_raw)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Auth setup failed: {exc}") from exc
+
+
+@app.delete("/api/auth")
+def remove_auth() -> dict[str, bool]:
+    ytm_service.clear_auth()
+    return {"authenticated": False}
+
+
+@app.get("/api/search")
+def search(
+    q: str = Query(..., min_length=1),
+    source: str = Query("ytm", pattern="^(ytm|soundcloud|spotify|youtube|bandcamp)$"),
+    filter: str = Query("songs", pattern="^(songs|videos|albums|playlists|artists)$"),
+    limit: int = Query(25, ge=1, le=50),
+) -> dict[str, Any]:
+    try:
+        return ytm_service.search_multi(q, source=source, filter_type=filter, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Search failed: {exc}") from exc
+
+
+@app.get("/api/artist")
+def get_artist(
+    id: str = Query(..., min_length=1),
+    source: str = Query("ytm", pattern="^(ytm|sp|spotify)$"),
+) -> dict[str, Any]:
+    try:
+        if source in {"sp", "spotify"}:
+            return sources_service.get_spotify_artist(id)
+        return ytm_service.get_ytm_artist(id)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to load artist: {exc}") from exc
+
+
+@app.get("/api/ytm/library")
+def ytm_library() -> dict[str, Any]:
+    try:
+        return ytm_service.get_ytm_library()
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to fetch YTM library: {exc}") from exc
+
+
+@app.get("/api/ytm/playlist")
+def ytm_playlist(id: str = Query(..., min_length=1)) -> dict[str, Any]:
+    try:
+        return ytm_service.load_any_url_or_id(id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to load playlist/URL: {exc}") from exc
+
+
+async def _proxy_stream_response(
+    request: Request,
+    video_id: str = "",
+    source_url: str = "",
+    source_kind: str = "",
+    match_query: str = "",
+    duration_sec: float = 0.0,
+) -> Response:
+    local = db.find_local_by_video_id(video_id) if video_id else None
+    if local is None and source_url:
+        local = db.find_local_by_source_url(source_url)
+    if local and Path(local["local_path"]).is_file():
+        lp = Path(local["local_path"])
+        mime = mimetypes.guess_type(str(lp))[0] or "audio/mp4"
+        return FileResponse(lp, media_type=mime)
+
+    range_hdr = request.headers.get("range")
+    last_err: Exception | None = None
+
+    for force_refresh in (False, True):
+        try:
+            stream_info = ytm_service.resolve_stream_target(
+                video_id=video_id,
+                source_url=source_url,
+                source_kind=source_kind,
+                match_query=match_query,
+                duration_sec=duration_sec,
+                force_refresh=force_refresh,
+            )
+        except Exception as exc:
+            last_err = exc
+            continue
+
+        if stream_info.get("kind") == "file":
+            return FileResponse(Path(stream_info["path"]), media_type=stream_info["mime_type"])
+
+        req_headers = dict(stream_info["http_headers"])
+        if range_hdr:
+            req_headers["Range"] = range_hdr
+
+        client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=120.0), follow_redirects=True)
+        try:
+            req = client.build_request(request.method, stream_info["url"], headers=req_headers)
+            resp = await client.send(req, stream=True)
+            if resp.status_code in (401, 403) and not force_refresh:
+                await resp.aclose()
+                await client.aclose()
+                continue
+
+            out_headers: dict[str, str] = {"Accept-Ranges": "bytes"}
+            for h in ("content-length", "content-range"):
+                if h in resp.headers:
+                    out_headers[h.title()] = resp.headers[h]
+            content_type = resp.headers.get("content-type") or stream_info["mime_type"]
+
+            if request.method == "HEAD":
+                status = resp.status_code
+                await resp.aclose()
+                await client.aclose()
+                return Response(status_code=status, headers=out_headers, media_type=content_type)
+
+            async def chunk_gen():
+                try:
+                    async for chunk in resp.aiter_bytes(chunk_size=65536):
+                        yield chunk
+                finally:
+                    await resp.aclose()
+                    await client.aclose()
+
+            return StreamingResponse(
+                chunk_gen(),
+                status_code=resp.status_code,
+                headers=out_headers,
+                media_type=content_type,
+            )
+        except Exception as exc:
+            await client.aclose()
+            last_err = exc
+
+    raise HTTPException(status_code=502, detail=f"Stream error: {last_err}")
+
+
+@app.api_route("/api/stream/{video_id}", methods=["GET", "HEAD"])
+async def stream_audio(video_id: str, request: Request) -> Response:
+    return await _proxy_stream_response(request, video_id=video_id)
+
+
+@app.api_route("/api/stream_track", methods=["GET", "HEAD"])
+async def stream_any_track(
+    request: Request,
+    video_id: str = Query(""),
+    source_url: str = Query(""),
+    source_kind: str = Query(""),
+    match_query: str = Query(""),
+    duration_sec: float = Query(0.0),
+) -> Response:
+    return await _proxy_stream_response(
+        request,
+        video_id=video_id,
+        source_url=source_url,
+        source_kind=source_kind,
+        match_query=match_query,
+        duration_sec=duration_sec,
+    )
+
+
+@app.get("/api/local/tracks")
+def local_tracks() -> dict[str, Any]:
+    tracks = ytm_service.scan_local_library()
+    return {"tracks": tracks}
+
+
+@app.post("/api/local/scan")
+def local_scan() -> dict[str, Any]:
+    tracks = ytm_service.scan_local_library()
+    return {"tracks": tracks, "count": len(tracks)}
+
+
+@app.post("/api/local/folders")
+def add_local_folder(req: AddFolderRequest) -> dict[str, Any]:
+    folder = Path(req.path).expanduser()
+    if not folder.is_dir():
+        raise HTTPException(status_code=400, detail=f"Directory not found: {folder}")
+    settings = config.load_settings()
+    dirs = list(settings.get("extra_local_dirs", []))
+    resolved = str(folder.resolve())
+    if resolved not in dirs and resolved != str(Path(settings["download_dir"]).resolve()):
+        dirs.append(resolved)
+    updated = config.save_settings({"extra_local_dirs": dirs})
+    tracks = ytm_service.scan_local_library()
+    return {"settings": updated, "count": len(tracks)}
+
+
+@app.get("/api/local/audio/{track_id}")
+def local_audio(track_id: str) -> FileResponse:
+    trk = db.get_track(track_id)
+    if not trk or not trk.get("local_path") or not Path(trk["local_path"]).is_file():
+        raise HTTPException(status_code=404, detail="Local track file not found.")
+    lp = Path(trk["local_path"])
+    mime_map = {
+        ".m4a": "audio/mp4",
+        ".mp3": "audio/mpeg",
+        ".opus": "audio/ogg",
+        ".ogg": "audio/ogg",
+        ".flac": "audio/flac",
+        ".wav": "audio/wav",
+        ".aac": "audio/aac",
+    }
+    mime = mime_map.get(lp.suffix.lower()) or mimetypes.guess_type(str(lp))[0] or "application/octet-stream"
+    return FileResponse(lp, media_type=mime)
+
+
+@app.get("/api/local/cover/{track_id}")
+def local_cover(track_id: str) -> Response:
+    trk = db.get_track(track_id)
+    if not trk or not trk.get("local_path"):
+        raise HTTPException(status_code=404, detail="Track not found.")
+    extracted = media_tags.extract_cover_bytes(Path(trk["local_path"]))
+    if not extracted:
+        raise HTTPException(status_code=404, detail="No embedded cover art.")
+    data, mime = extracted
+    return Response(content=data, media_type=mime)
+
+
+def _enqueue_download(req: DownloadTrackRequest) -> str:
+    job_id = ytm_service.create_job_id()
+    db.upsert_job(
+        {
+            "job_id": job_id,
+            "video_id": req.video_id,
+            "source_url": req.source_url,
+            "title": req.title,
+            "artist": req.artist,
+            "status": "queued",
+            "progress": 0.0,
+            "message": "Queued",
+            "created_at": time.time(),
+        }
+    )
+    with _POOL_LOCK:
+        _DOWNLOAD_POOL.submit(
+            ytm_service.download_track_job,
+            job_id,
+            req.video_id,
+            req.title,
+            req.artist,
+            req.album,
+            req.duration_sec,
+            req.thumbnail_url,
+            req.playlist_name,
+            req.track_num,
+            req.total_tracks,
+            req.source_url,
+            req.source_kind,
+            req.match_query,
+            req.id,
+        )
+    return job_id
+
+
+@app.post("/api/download/track")
+def download_track(req: DownloadTrackRequest) -> dict[str, Any]:
+    job_id = _enqueue_download(req)
+    return {"job_id": job_id, "status": "queued"}
+
+
+@app.post("/api/download/playlist")
+def download_playlist(req: DownloadPlaylistRequest) -> dict[str, Any]:
+    total = len(req.tracks)
+    job_ids: list[str] = []
+    for idx, t in enumerate(req.tracks, 1):
+        t.playlist_name = req.playlist_name
+        t.track_num = idx
+        t.total_tracks = total
+        job_ids.append(_enqueue_download(t))
+    return {"queued": len(job_ids), "job_ids": job_ids}
+
+
+@app.get("/api/downloads")
+def list_downloads() -> dict[str, Any]:
+    return {"jobs": db.list_jobs(60)}
+
+
+@app.get("/api/lyrics")
+def get_lyrics(
+    title: str = Query(..., min_length=1),
+    artist: str = Query("Unknown Artist"),
+    album: str = Query(""),
+    duration_sec: float = Query(0.0),
+    track_id: str | None = Query(None),
+    video_id: str | None = Query(None),
+    force_refresh: bool = Query(False),
+) -> dict[str, Any]:
+    local_path: str | None = None
+    if track_id:
+        trk = db.get_track(track_id)
+        if trk and trk.get("local_path"):
+            local_path = trk["local_path"]
+    if not local_path and video_id:
+        loc = db.find_local_by_video_id(video_id)
+        if loc:
+            local_path = loc["local_path"]
+
+    return lyrics_service.fetch_lyrics_cascade(
+        track_id=track_id,
+        title=title,
+        artist=artist,
+        album=album,
+        duration_sec=duration_sec,
+        video_id=video_id,
+        local_path=local_path,
+        ytm_client=ytm_service.get_ytm_client(),
+        force_refresh=force_refresh,
+    )
+
+
+@app.post("/api/lyrics/save")
+def save_lyrics(req: SaveLyricsRequest) -> dict[str, Any]:
+    lrc_text = req.lrc_text.strip()
+    offset_ms = req.offset_ms
+    if lrc_text and req.bake_offset and offset_ms != 0:
+        lrc_text = lyrics_service.shift_lrc_timestamps(lrc_text, offset_ms)
+        offset_ms = 0
+
+    lines, _ = lyrics_service.parse_lrc(lrc_text) if lrc_text else ([], 0)
+    is_synced = bool(lines)
+    plain_text = req.plain_text.strip() or (media_tags.lrc_to_plain(lrc_text) if lrc_text else "")
+
+    tkey = lyrics_service.make_track_key(req.track_id, req.video_id, req.artist, req.title)
+    db.upsert_cached_lyrics(tkey, lrc_text, plain_text, is_synced, offset_ms, req.source)
+
+    trk = db.get_track(req.track_id) if req.track_id else None
+    if trk is None and req.video_id:
+        trk = db.find_local_by_video_id(req.video_id)
+
+    saved_lrc_path = ""
+    if trk and trk.get("local_path") and Path(trk["local_path"]).is_file():
+        settings = config.load_settings()
+        audio_path = Path(trk["local_path"])
+        lrc_p = media_tags.write_tags_and_lyrics(
+            audio_path=audio_path,
+            lrc_text=lrc_text,
+            plain_text=plain_text,
+            embed_lyrics=bool(settings["embed_lyrics"]),
+            write_lrc_sidecar=bool(settings["write_lrc_sidecar"]),
+        )
+        if lrc_p:
+            saved_lrc_path = str(lrc_p)
+            trk["lrc_path"] = saved_lrc_path
+            db.upsert_track(trk)
+
+    return {
+        "track_key": tkey,
+        "lrc_text": lrc_text,
+        "plain_text": plain_text,
+        "lines": lines,
+        "is_synced": is_synced,
+        "offset_ms": offset_ms,
+        "source": req.source,
+        "saved_lrc_path": saved_lrc_path,
+    }
+
+
+@app.get("/")
+def index() -> FileResponse:
+    return FileResponse(_STATIC_DIR / "index.html")
+
+
+app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")

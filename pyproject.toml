@@ -1,0 +1,15 @@
+[project]
+name = "ytm-player"
+version = "0.2.0"
+description = "Ad-free multi-source music player (YTM, SoundCloud, Bandcamp, Spotify match), VLC exporter, synced LRC studio, and Web Audio EQ."
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "ytmusicapi>=1.11.0",
+    "yt-dlp>=2025.1.0",
+    "spotifyscraper>=3.9.0",
+    "mutagen>=1.47.0",
+    "httpx>=0.28.0",
+    "python-multipart>=0.0.18",
+]
