@@ -84,6 +84,22 @@ class AddFolderRequest(BaseModel):
     path: str
 
 
+class CreatePlaylistRequest(BaseModel):
+    name: str
+    description: str = ""
+    tracks: list[dict[str, Any]] = []
+
+
+class UpdatePlaylistRequest(BaseModel):
+    name: str | None = None
+    description: str | None = None
+    tracks: list[dict[str, Any]] | None = None
+
+
+class AppendPlaylistTracksRequest(BaseModel):
+    tracks: list[dict[str, Any]]
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     return {"ok": True, "authenticated": ytm_service.is_authenticated()}
@@ -334,7 +350,7 @@ def local_cover(track_id: str) -> Response:
     return Response(content=data, media_type=mime)
 
 
-def _enqueue_download(req: DownloadTrackRequest) -> str:
+def _enqueue_download(req: DownloadTrackRequest) -> tuple[str, concurrent.futures.Future]:
     job_id = ytm_service.create_job_id()
     db.upsert_job(
         {
@@ -350,7 +366,7 @@ def _enqueue_download(req: DownloadTrackRequest) -> str:
         }
     )
     with _POOL_LOCK:
-        _DOWNLOAD_POOL.submit(
+        fut = _DOWNLOAD_POOL.submit(
             ytm_service.download_track_job,
             job_id,
             req.video_id,
@@ -367,25 +383,177 @@ def _enqueue_download(req: DownloadTrackRequest) -> str:
             req.match_query,
             req.id,
         )
-    return job_id
+    return job_id, fut
+
+
+def _sync_playlist_batch(playlist_name: str, raw_tracks: list[dict[str, Any]], skip_existing: bool = True) -> dict[str, Any]:
+    """Export remote tracks in a playlist/queue and generate a VLC .m3u8 file once complete."""
+    total = len(raw_tracks)
+    job_ids: list[str] = []
+    pending_futs: list[tuple[int, concurrent.futures.Future]] = []
+    resolved_tracks = [dict(t) for t in raw_tracks]
+
+    for idx, t in enumerate(resolved_tracks):
+        lp = t.get("local_path") or ""
+        if skip_existing and lp and Path(lp).is_file():
+            continue
+        req = DownloadTrackRequest(
+            id=str(t.get("id") or ""),
+            video_id=str(t.get("video_id") or ""),
+            source_url=str(t.get("source_url") or ""),
+            source_kind=str(t.get("source_kind") or t.get("source") or "ytm"),
+            match_query=str(t.get("match_query") or ""),
+            title=str(t.get("title") or "Untitled"),
+            artist=str(t.get("artist") or "Unknown Artist"),
+            album=str(t.get("album") or ""),
+            duration_sec=float(t.get("duration_sec") or 0),
+            thumbnail_url=str(t.get("thumbnail_url") or ""),
+            playlist_name=playlist_name,
+            track_num=idx + 1,
+            total_tracks=total,
+        )
+        jid, fut = _enqueue_download(req)
+        job_ids.append(jid)
+        pending_futs.append((idx, fut))
+
+    m3u_job_id = ytm_service.create_job_id()
+    db.upsert_job(
+        {
+            "job_id": m3u_job_id,
+            "video_id": "",
+            "source_url": "",
+            "title": f"{playlist_name}.m3u8",
+            "artist": "VLC Playlist",
+            "status": "queued" if pending_futs else "tagging",
+            "progress": 10.0 if pending_futs else 80.0,
+            "message": f"Waiting for {len(pending_futs)} tracks..." if pending_futs else "Writing .m3u8 playlist...",
+            "created_at": time.time(),
+        }
+    )
+
+    def _finalize_m3u8() -> None:
+        for idx, fut in pending_futs:
+            try:
+                rec = fut.result()
+                resolved_tracks[idx]["local_path"] = rec.get("local_path", "")
+                if rec.get("duration_sec"):
+                    resolved_tracks[idx]["duration_sec"] = rec["duration_sec"]
+            except Exception:
+                pass
+        try:
+            m3u_path = ytm_service.write_playlist_m3u8(playlist_name, resolved_tracks)
+            db.upsert_job(
+                {
+                    "job_id": m3u_job_id,
+                    "video_id": "",
+                    "source_url": "",
+                    "title": f"{playlist_name}.m3u8",
+                    "artist": "VLC Playlist",
+                    "status": "done",
+                    "progress": 100.0,
+                    "message": f"Saved {m3u_path.name} ({sum(1 for t in resolved_tracks if t.get('local_path'))}/{total} tracks)",
+                    "output_path": str(m3u_path),
+                }
+            )
+        except Exception as exc:
+            db.upsert_job(
+                {
+                    "job_id": m3u_job_id,
+                    "video_id": "",
+                    "source_url": "",
+                    "title": f"{playlist_name}.m3u8",
+                    "artist": "VLC Playlist",
+                    "status": "error",
+                    "progress": 0.0,
+                    "message": str(exc),
+                }
+            )
+
+    if pending_futs:
+        threading.Thread(target=_finalize_m3u8, daemon=True).start()
+    else:
+        _finalize_m3u8()
+
+    return {"queued": len(job_ids), "skipped_local": total - len(job_ids), "job_ids": job_ids, "m3u_job_id": m3u_job_id}
 
 
 @app.post("/api/download/track")
 def download_track(req: DownloadTrackRequest) -> dict[str, Any]:
-    job_id = _enqueue_download(req)
+    job_id, _ = _enqueue_download(req)
     return {"job_id": job_id, "status": "queued"}
 
 
 @app.post("/api/download/playlist")
 def download_playlist(req: DownloadPlaylistRequest) -> dict[str, Any]:
-    total = len(req.tracks)
-    job_ids: list[str] = []
-    for idx, t in enumerate(req.tracks, 1):
-        t.playlist_name = req.playlist_name
-        t.track_num = idx
-        t.total_tracks = total
-        job_ids.append(_enqueue_download(t))
-    return {"queued": len(job_ids), "job_ids": job_ids}
+    return _sync_playlist_batch(
+        req.playlist_name,
+        [t.model_dump() for t in req.tracks],
+        skip_existing=True,
+    )
+
+
+@app.get("/api/saved_playlists")
+def list_saved_playlists() -> dict[str, Any]:
+    return {"playlists": db.list_saved_playlists()}
+
+
+@app.post("/api/saved_playlists")
+def create_saved_playlist(req: CreatePlaylistRequest) -> dict[str, Any]:
+    if not req.name.strip():
+        raise HTTPException(status_code=400, detail="Playlist name is required.")
+    return db.create_saved_playlist(req.name, req.tracks, req.description)
+
+
+@app.get("/api/saved_playlists/{playlist_id}")
+def get_saved_playlist(playlist_id: str) -> dict[str, Any]:
+    pl = db.get_saved_playlist(playlist_id)
+    if not pl:
+        raise HTTPException(status_code=404, detail="Saved playlist not found.")
+    return pl
+
+
+@app.patch("/api/saved_playlists/{playlist_id}")
+def update_saved_playlist(playlist_id: str, req: UpdatePlaylistRequest) -> dict[str, Any]:
+    pl = db.update_saved_playlist(playlist_id, name=req.name, description=req.description, tracks=req.tracks)
+    if not pl:
+        raise HTTPException(status_code=404, detail="Saved playlist not found.")
+    return pl
+
+
+@app.post("/api/saved_playlists/{playlist_id}/tracks")
+def append_saved_playlist_tracks(playlist_id: str, req: AppendPlaylistTracksRequest) -> dict[str, Any]:
+    if not req.tracks:
+        raise HTTPException(status_code=400, detail="No tracks provided.")
+    pl = db.append_to_saved_playlist(playlist_id, req.tracks)
+    if not pl:
+        raise HTTPException(status_code=404, detail="Saved playlist not found.")
+    return pl
+
+
+@app.delete("/api/saved_playlists/{playlist_id}/tracks/{position}")
+def remove_saved_playlist_track(playlist_id: str, position: int) -> dict[str, Any]:
+    pl = db.remove_from_saved_playlist(playlist_id, position)
+    if not pl:
+        raise HTTPException(status_code=404, detail="Saved playlist not found.")
+    return pl
+
+
+@app.delete("/api/saved_playlists/{playlist_id}")
+def delete_saved_playlist(playlist_id: str) -> dict[str, bool]:
+    ok = db.delete_saved_playlist(playlist_id)
+    if not ok:
+        raise HTTPException(status_code=404, detail="Saved playlist not found.")
+    return {"deleted": True}
+
+
+@app.post("/api/saved_playlists/{playlist_id}/sync")
+def sync_saved_playlist(playlist_id: str) -> dict[str, Any]:
+    pl = db.get_saved_playlist(playlist_id)
+    if not pl:
+        raise HTTPException(status_code=404, detail="Saved playlist not found.")
+    if not pl["tracks"]:
+        raise HTTPException(status_code=400, detail="Playlist has no tracks to sync.")
+    return _sync_playlist_batch(pl["name"], pl["tracks"], skip_existing=True)
 
 
 @app.get("/api/downloads")

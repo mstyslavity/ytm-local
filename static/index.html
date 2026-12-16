@@ -21,6 +21,7 @@
       <nav class="nav">
         <button class="nav-btn active" data-view="search">Search</button>
         <button class="nav-btn" data-view="playlist">Playlist / URL</button>
+        <button class="nav-btn" data-view="saved">Mixed Playlists</button>
         <button class="nav-btn" data-view="ytm-lib">My YTM Library</button>
         <button class="nav-btn" data-view="local">Local VLC Library</button>
         <button class="nav-btn" data-view="downloads">
@@ -131,11 +132,32 @@
         <div id="dl-list" class="track-list"></div>
       </section>
 
+      <!-- Saved Mixed Playlists View -->
+      <section id="view-saved" class="view">
+        <div class="view-header">
+          <div>
+            <h1 id="saved-title">Saved Mixed Playlists</h1>
+            <div id="saved-subtitle" class="muted">Cross-source playlists persisted in SQLite — mix YTM, Spotify, SoundCloud, Bandcamp &amp; local tracks.</div>
+          </div>
+          <div class="row-gap" id="saved-actions">
+            <button id="saved-new-btn" class="btn primary">+ New Playlist</button>
+          </div>
+        </div>
+        <div id="saved-content" class="track-list"></div>
+      </section>
+
       <!-- Queue View -->
       <section id="view-queue" class="view">
         <div class="view-header">
-          <h1>Up Next Queue</h1>
-          <button id="q-clear-btn" class="btn">Clear Queue</button>
+          <div>
+            <h1>Up Next Queue</h1>
+            <div class="muted">Persists across reloads. Save or export your mixed queue directly for VLC.</div>
+          </div>
+          <div class="row-gap">
+            <button id="q-save-pl-btn" class="btn primary">Save as Mixed Playlist</button>
+            <button id="q-sync-vlc-btn" class="btn accent">Sync Queue to VLC</button>
+            <button id="q-clear-btn" class="btn">Clear Queue</button>
+          </div>
         </div>
         <div id="q-list" class="track-list"></div>
       </section>
@@ -360,6 +382,21 @@
 
     <audio id="audio-el" preload="metadata" crossorigin="anonymous"></audio>
   </footer>
+
+  <!-- Quick Add-to-Mixed-Playlist Modal -->
+  <div id="pl-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="row-gap space-between">
+        <strong id="pl-modal-title">Add to Mixed Playlist</strong>
+        <button id="pl-modal-close" class="btn small">Close</button>
+      </div>
+      <div id="pl-modal-list" class="track-list" style="max-height:220px;overflow-y:auto"></div>
+      <form id="pl-modal-create" class="row-gap">
+        <input id="pl-modal-new-name" type="text" placeholder="Or create new playlist name..." style="flex:1" required />
+        <button type="submit" class="btn primary small">Create &amp; Add</button>
+      </form>
+    </div>
+  </div>
 
   <script src="/static/app.js"></script>
 </body>

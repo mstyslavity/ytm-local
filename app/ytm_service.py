@@ -810,5 +810,34 @@ def scan_local_library() -> list[dict[str, Any]]:
     return db.list_local_tracks()
 
 
+def write_playlist_m3u8(playlist_name: str, tracks: list[dict[str, Any]]) -> Path:
+    """Write a UTF-8 .m3u8 playlist file for VLC referencing exported or existing local tracks."""
+    settings = config.load_settings()
+    base_dir = Path(settings["download_dir"])
+    safe_name = _sanitize_fs(playlist_name)
+    target_dir = base_dir / safe_name
+    target_dir.mkdir(parents=True, exist_ok=True)
+    m3u_path = target_dir / f"{safe_name}.m3u8"
+
+    lines = ["#EXTM3U", f"#PLAYLIST:{playlist_name}"]
+    for trk in tracks:
+        lp = trk.get("local_path") or ""
+        if not lp or not Path(lp).is_file():
+            continue
+        p = Path(lp).resolve()
+        try:
+            ref = str(p.relative_to(target_dir.resolve()))
+        except ValueError:
+            ref = str(p)
+        dur = round(float(trk.get("duration_sec") or 0))
+        artist = trk.get("artist") or "Unknown Artist"
+        title = trk.get("title") or p.stem
+        lines.append(f"#EXTINF:{dur},{artist} - {title}")
+        lines.append(ref)
+
+    m3u_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return m3u_path
+
+
 def create_job_id() -> str:
     return uuid.uuid4().hex[:12]

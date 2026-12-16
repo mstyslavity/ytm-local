@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 import time
+import uuid
+from pathlib import Path
 from typing import Any
 
 from .config import DB_PATH, ensure_dirs
@@ -17,6 +20,7 @@ def _connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA foreign_keys=ON;")
     return conn
 
 
@@ -70,6 +74,22 @@ def init_db() -> None:
                 message TEXT DEFAULT '',
                 output_path TEXT DEFAULT '',
                 created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS playlists (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                description TEXT DEFAULT '',
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS playlist_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                track_json TEXT NOT NULL,
+                added_at REAL NOT NULL
             );
             """
         )
@@ -241,3 +261,179 @@ def list_jobs(limit: int = 50) -> list[dict[str, Any]]:
             "SELECT * FROM download_jobs ORDER BY created_at DESC LIMIT ?", (limit,)
         ).fetchall()
     return [dict(r) for r in rows]
+
+
+def _enrich_playlist_track(conn: sqlite3.Connection, trk: dict[str, Any]) -> dict[str, Any]:
+    """Refresh local_path / lrc_path / format for a saved playlist track from tracks table."""
+    item = dict(trk)
+    row = None
+    if item.get("id"):
+        row = conn.execute("SELECT local_path, lrc_path, format, duration_sec FROM tracks WHERE id = ?", (item["id"],)).fetchone()
+    if row is None and item.get("video_id"):
+        row = conn.execute("SELECT local_path, lrc_path, format, duration_sec FROM tracks WHERE video_id = ? AND local_path != '' LIMIT 1", (item["video_id"],)).fetchone()
+    if row is None and item.get("source_url"):
+        row = conn.execute("SELECT local_path, lrc_path, format, duration_sec FROM tracks WHERE source_url = ? AND local_path != '' LIMIT 1", (item["source_url"],)).fetchone()
+
+    lp = row["local_path"] if row and row["local_path"] and Path(row["local_path"]).is_file() else ""
+    if not lp and item.get("local_path") and Path(item["local_path"]).is_file():
+        lp = item["local_path"]
+
+    item["local_path"] = lp
+    if lp:
+        lrc_file = Path(lp).with_suffix(".lrc")
+        item["lrc_path"] = str(lrc_file) if lrc_file.is_file() else (row["lrc_path"] if row else "")
+        item["format"] = (row["format"] if row and row["format"] else Path(lp).suffix.lstrip(".").lower())
+        if row and row["duration_sec"] and not item.get("duration_sec"):
+            item["duration_sec"] = float(row["duration_sec"])
+    else:
+        item["lrc_path"] = ""
+    return item
+
+
+def list_saved_playlists() -> list[dict[str, Any]]:
+    """Return summary cards for all saved mixed playlists."""
+    with _LOCK, _connect() as conn:
+        pls = conn.execute("SELECT * FROM playlists ORDER BY updated_at DESC").fetchall()
+        out: list[dict[str, Any]] = []
+        for pl in pls:
+            items = conn.execute(
+                "SELECT track_json FROM playlist_items WHERE playlist_id = ? ORDER BY position ASC",
+                (pl["id"],),
+            ).fetchall()
+            sources: list[str] = []
+            thumbs: list[str] = []
+            for row in items:
+                try:
+                    t = json.loads(row["track_json"])
+                except Exception:
+                    continue
+                sk = str(t.get("source_kind") or t.get("source") or "ytm")
+                if sk not in sources:
+                    sources.append(sk)
+                th = t.get("thumbnail_url") or ""
+                if th and len(thumbs) < 4 and th not in thumbs:
+                    thumbs.append(th)
+            out.append(
+                {
+                    "id": pl["id"],
+                    "name": pl["name"],
+                    "description": pl["description"],
+                    "track_count": len(items),
+                    "sources": sources,
+                    "thumbs": thumbs,
+                    "created_at": pl["created_at"],
+                    "updated_at": pl["updated_at"],
+                }
+            )
+        return out
+
+
+def get_saved_playlist(playlist_id: str) -> dict[str, Any] | None:
+    """Fetch a single saved mixed playlist with its ordered enriched tracks."""
+    with _LOCK, _connect() as conn:
+        pl = conn.execute("SELECT * FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+        if not pl:
+            return None
+        rows = conn.execute(
+            "SELECT track_json FROM playlist_items WHERE playlist_id = ? ORDER BY position ASC",
+            (playlist_id,),
+        ).fetchall()
+        tracks: list[dict[str, Any]] = []
+        for r in rows:
+            try:
+                tracks.append(_enrich_playlist_track(conn, json.loads(r["track_json"])))
+            except Exception:
+                continue
+        return {
+            "id": pl["id"],
+            "name": pl["name"],
+            "description": pl["description"],
+            "tracks": tracks,
+            "created_at": pl["created_at"],
+            "updated_at": pl["updated_at"],
+        }
+
+
+def create_saved_playlist(name: str, tracks: list[dict[str, Any]], description: str = "") -> dict[str, Any]:
+    """Create a new saved mixed playlist and return it."""
+    pid = "mix_" + uuid.uuid4().hex[:10]
+    now = time.time()
+    clean_name = name.strip() or "Mixed Playlist"
+    with _LOCK, _connect() as conn:
+        conn.execute(
+            "INSERT INTO playlists (id, name, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (pid, clean_name, description.strip(), now, now),
+        )
+        for pos, trk in enumerate(tracks):
+            conn.execute(
+                "INSERT INTO playlist_items (playlist_id, position, track_json, added_at) VALUES (?, ?, ?, ?)",
+                (pid, pos, json.dumps(trk, ensure_ascii=False), now),
+            )
+    return get_saved_playlist(pid) or {"id": pid, "name": clean_name, "tracks": tracks}
+
+
+def update_saved_playlist(
+    playlist_id: str,
+    name: str | None = None,
+    description: str | None = None,
+    tracks: list[dict[str, Any]] | None = None,
+) -> dict[str, Any] | None:
+    """Update playlist metadata and/or replace ordered track items."""
+    now = time.time()
+    with _LOCK, _connect() as conn:
+        pl = conn.execute("SELECT * FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+        if not pl:
+            return None
+        new_name = name.strip() if name is not None and name.strip() else pl["name"]
+        new_desc = description.strip() if description is not None else pl["description"]
+        conn.execute(
+            "UPDATE playlists SET name = ?, description = ?, updated_at = ? WHERE id = ?",
+            (new_name, new_desc, now, playlist_id),
+        )
+        if tracks is not None:
+            conn.execute("DELETE FROM playlist_items WHERE playlist_id = ?", (playlist_id,))
+            for pos, trk in enumerate(tracks):
+                conn.execute(
+                    "INSERT INTO playlist_items (playlist_id, position, track_json, added_at) VALUES (?, ?, ?, ?)",
+                    (playlist_id, pos, json.dumps(trk, ensure_ascii=False), now),
+                )
+    return get_saved_playlist(playlist_id)
+
+
+def append_to_saved_playlist(playlist_id: str, tracks: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Append tracks to an existing saved mixed playlist."""
+    now = time.time()
+    with _LOCK, _connect() as conn:
+        pl = conn.execute("SELECT id FROM playlists WHERE id = ?", (playlist_id,)).fetchone()
+        if not pl:
+            return None
+        row = conn.execute(
+            "SELECT COALESCE(MAX(position), -1) AS max_pos FROM playlist_items WHERE playlist_id = ?",
+            (playlist_id,),
+        ).fetchone()
+        start_pos = int(row["max_pos"]) + 1
+        for idx, trk in enumerate(tracks):
+            conn.execute(
+                "INSERT INTO playlist_items (playlist_id, position, track_json, added_at) VALUES (?, ?, ?, ?)",
+                (playlist_id, start_pos + idx, json.dumps(trk, ensure_ascii=False), now),
+            )
+        conn.execute("UPDATE playlists SET updated_at = ? WHERE id = ?", (now, playlist_id))
+    return get_saved_playlist(playlist_id)
+
+
+def remove_from_saved_playlist(playlist_id: str, position: int) -> dict[str, Any] | None:
+    """Remove track at `position` and compact remaining positions."""
+    pl = get_saved_playlist(playlist_id)
+    if not pl:
+        return None
+    tracks = pl["tracks"]
+    if 0 <= position < len(tracks):
+        tracks.pop(position)
+    return update_saved_playlist(playlist_id, tracks=tracks)
+
+
+def delete_saved_playlist(playlist_id: str) -> bool:
+    """Delete a saved mixed playlist."""
+    with _LOCK, _connect() as conn:
+        cur = conn.execute("DELETE FROM playlists WHERE id = ?", (playlist_id,))
+    return cur.rowcount > 0

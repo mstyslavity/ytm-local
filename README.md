@@ -13,8 +13,9 @@ Stream ad-free across sources, export tracks and playlists into standard **VLC-c
   - **SoundCloud**: Direct search and track/set/artist URL import (HLS `m3u8` streams auto-remux via `ffmpeg` for smooth browser scrubbing).
   - **Spotify (Auto-Matched)**: Search Spotify tracks, artists, albums, and playlists—or paste `open.spotify.com/...` URLs—and stream/export matched audio while preserving Spotify metadata and cover art.
   - **Bandcamp**: Paste any `https://<artist>.bandcamp.com/track/...`, `/album/...`, or `/music` discography URL (or enter an artist handle). *(Note: Bandcamp's global search page is gated behind an anti-bot challenge, so Bandcamp supports direct track/album/artist URLs rather than keyword search.)*
-- **VLC-Native Offline Export**:
-  - Save individual tracks or entire playlists/albums directly as `.m4a` (AAC), `.mp3` (ID3v2.3 + `USLT` + `SYLT`), `.opus`, or `.flac`.
+- **VLC-Native Offline Export & Saved Mixed Playlists**:
+  - Save cross-source queues (`YTM` + `Spotify` + `SoundCloud` + `Bandcamp` + `Local`) as permanent SQLite **Mixed Playlists** (`+PL` on any track), reorder them, and export an entire mixed playlist to a VLC folder with a generated `.m3u8` playlist file in one click.
+  - Export individual tracks or entire albums directly as `.m4a` (AAC), `.mp3` (ID3v2.3 + `USLT` + `SYLT`), `.opus`, or `.flac`.
   - Automatically embeds cover art, tags, lyrics, and writes adjacent `.lrc` sidecar files.
   - Optional `-14 LUFS` loudness normalization (`loudnorm`) on export.
 - **Synced Lyrics & Tap-to-Sync Studio**:

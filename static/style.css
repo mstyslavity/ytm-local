@@ -414,6 +414,37 @@ input[type="range"] { flex: 1; accent-color: var(--accent); cursor: pointer; }
 .player-right { display: flex; align-items: center; justify-content: flex-end; gap: 10px; }
 .vol-wrap { display: flex; align-items: center; gap: 6px; width: 125px; }
 
+/* Modal & Mixed Playlist Mosaic */
+.modal {
+  position: fixed;
+  inset: 0;
+  background: rgba(5, 8, 14, 0.72);
+  display: grid;
+  place-items: center;
+  z-index: 50;
+}
+.modal-card {
+  width: min(440px, 92vw);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.mosaic {
+  width: 44px;
+  height: 44px;
+  border-radius: 6px;
+  overflow: hidden;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  grid-template-rows: 1fr 1fr;
+  background: #1f2638;
+}
+.mosaic img { width: 100%; height: 100%; object-fit: cover; }
+
 @media (max-width: 1080px) {
   .app-shell { grid-template-columns: 180px 1fr 310px; }
 }

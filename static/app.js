@@ -32,6 +32,9 @@ const state = {
     stamped: [],
   },
   localTracks: [],
+  savedPlaylists: [],
+  openSavedPlaylist: null,
+  pendingPlaylistTrack: null,
   fx: {
     eqOn: true,
     preset: "flat",
@@ -92,6 +95,7 @@ function switchView(name) {
   if (name === "local") loadLocalLibrary();
   if (name === "downloads") refreshDownloads();
   if (name === "ytm-lib") loadYtmLibrary();
+  if (name === "saved") loadSavedPlaylists();
   if (name === "queue") renderQueue();
   if (name === "settings") loadSettings();
 }
@@ -185,6 +189,38 @@ function renderTrackList(container, tracks, opts = {}) {
     qBtn.title = "Add to Queue";
     qBtn.onclick = () => addToQueue(t);
     actions.appendChild(qBtn);
+
+    const plBtn = document.createElement("button");
+    plBtn.className = "btn small";
+    plBtn.textContent = "+PL";
+    plBtn.title = "Add to Mixed Playlist";
+    plBtn.onclick = () => openPlaylistPicker(t);
+    actions.appendChild(plBtn);
+
+    if (opts.onMoveUp && idx > 0) {
+      const upBtn = document.createElement("button");
+      upBtn.className = "btn small";
+      upBtn.textContent = "↑";
+      upBtn.title = "Move Up";
+      upBtn.onclick = () => opts.onMoveUp(idx);
+      actions.appendChild(upBtn);
+    }
+    if (opts.onMoveDown && idx < tracks.length - 1) {
+      const dnBtn = document.createElement("button");
+      dnBtn.className = "btn small";
+      dnBtn.textContent = "↓";
+      dnBtn.title = "Move Down";
+      dnBtn.onclick = () => opts.onMoveDown(idx);
+      actions.appendChild(dnBtn);
+    }
+    if (opts.onRemove) {
+      const rmBtn = document.createElement("button");
+      rmBtn.className = "btn small danger";
+      rmBtn.textContent = "×";
+      rmBtn.title = "Remove";
+      rmBtn.onclick = () => opts.onRemove(idx);
+      actions.appendChild(rmBtn);
+    }
 
     if (t.video_id || t.source_url || t.source_kind === "sp") {
       const dlBtn = document.createElement("button");
@@ -547,10 +583,44 @@ function drawSpectrumLoop() {
   requestAnimationFrame(tick);
 }
 
-/* Playback & Queue */
+/* Playback & Persistent Queue */
+function persistQueue() {
+  try {
+    localStorage.setItem("ytm_local_queue", JSON.stringify({
+      queue: state.queue,
+      queueIndex: state.queueIndex,
+    }));
+  } catch {}
+}
+
+function restoreQueue() {
+  try {
+    const raw = localStorage.getItem("ytm_local_queue");
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed.queue) && parsed.queue.length) {
+      state.queue = parsed.queue;
+      state.queueIndex = Math.min(Math.max(0, Number(parsed.queueIndex) || 0), state.queue.length - 1);
+      updateQueueBadge();
+      const trk = state.queue[state.queueIndex];
+      if (trk) {
+        state.currentTrack = trk;
+        el("np-title").textContent = trk.title;
+        el("np-artist").textContent = trk.artist;
+        const thumb = trackThumb(trk);
+        if (thumb) {
+          el("np-art").src = thumb;
+          el("np-art").style.visibility = "visible";
+        }
+      }
+    }
+  } catch {}
+}
+
 function playTrackFromList(tracks, idx) {
   state.queue = tracks.map((x) => ({ ...x }));
   state.queueIndex = idx;
+  persistQueue();
   updateQueueBadge();
   startTrack(state.queue[idx]);
 }
@@ -559,7 +629,10 @@ function addToQueue(track) {
   state.queue.push({ ...track });
   if (state.queueIndex === -1) {
     state.queueIndex = 0;
+    persistQueue();
     startTrack(state.queue[0]);
+  } else {
+    persistQueue();
   }
   updateQueueBadge();
 }
@@ -575,15 +648,257 @@ function updateQueueBadge() {
 }
 
 function renderQueue() {
-  renderTrackList(el("q-list"), state.queue, { emptyText: "Queue is empty." });
+  renderTrackList(el("q-list"), state.queue, {
+    emptyText: "Queue is empty.",
+    onMoveUp: (i) => {
+      [state.queue[i - 1], state.queue[i]] = [state.queue[i], state.queue[i - 1]];
+      if (state.queueIndex === i) state.queueIndex = i - 1;
+      else if (state.queueIndex === i - 1) state.queueIndex = i;
+      persistQueue();
+      renderQueue();
+    },
+    onMoveDown: (i) => {
+      [state.queue[i + 1], state.queue[i]] = [state.queue[i], state.queue[i + 1]];
+      if (state.queueIndex === i) state.queueIndex = i + 1;
+      else if (state.queueIndex === i + 1) state.queueIndex = i;
+      persistQueue();
+      renderQueue();
+    },
+    onRemove: (i) => {
+      state.queue.splice(i, 1);
+      if (state.queueIndex >= state.queue.length) state.queueIndex = state.queue.length - 1;
+      persistQueue();
+      updateQueueBadge();
+      renderQueue();
+    },
+  });
 }
 
 el("q-clear-btn").onclick = () => {
   state.queue = [];
   state.queueIndex = -1;
+  persistQueue();
   updateQueueBadge();
   renderQueue();
 };
+
+el("q-save-pl-btn").onclick = async () => {
+  if (!state.queue.length) return alert("Queue is empty.");
+  const name = window.prompt("Name for this Saved Mixed Playlist:", "My Mixed Playlist");
+  if (!name || !name.trim()) return;
+  const pl = await api("/api/saved_playlists", {
+    method: "POST",
+    body: JSON.stringify({ name: name.trim(), tracks: state.queue }),
+  });
+  openSavedPlaylist(pl.id);
+};
+
+el("q-sync-vlc-btn").onclick = async () => {
+  if (!state.queue.length) return alert("Queue is empty.");
+  const name = window.prompt("VLC Folder / .m3u8 Playlist Name:", "Mixed Queue");
+  if (!name || !name.trim()) return;
+  await api("/api/download/playlist", {
+    method: "POST",
+    body: JSON.stringify({ playlist_name: name.trim(), tracks: state.queue }),
+  });
+  switchView("downloads");
+};
+
+/* Saved Mixed Playlists */
+async function loadSavedPlaylists() {
+  state.openSavedPlaylist = null;
+  el("saved-title").textContent = "Saved Mixed Playlists";
+  el("saved-subtitle").textContent = "Cross-source playlists persisted in SQLite — mix YTM, Spotify, SoundCloud, Bandcamp & local tracks.";
+  el("saved-actions").innerHTML = `<button id="saved-new-btn" class="btn primary">+ New Playlist</button>`;
+  el("saved-new-btn").onclick = async () => {
+    const name = window.prompt("New Mixed Playlist name:", "Mixed Tape");
+    if (!name || !name.trim()) return;
+    const created = await api("/api/saved_playlists", {
+      method: "POST",
+      body: JSON.stringify({ name: name.trim(), tracks: [] }),
+    });
+    openSavedPlaylist(created.id);
+  };
+
+  const data = await api("/api/saved_playlists");
+  state.savedPlaylists = data.playlists || [];
+  const box = el("saved-content");
+  box.innerHTML = "";
+  if (!state.savedPlaylists.length) {
+    box.innerHTML = `<div class="empty-hint">No saved mixed playlists yet. Click <strong>+PL</strong> on any track or <strong>Save as Mixed Playlist</strong> in the Queue tab.</div>`;
+    return;
+  }
+  state.savedPlaylists.forEach((pl) => {
+    const row = document.createElement("div");
+    row.className = "track-row";
+
+    const mosaic = document.createElement("div");
+    mosaic.className = "mosaic";
+    (pl.thumbs || []).slice(0, 4).forEach((u) => {
+      const im = document.createElement("img");
+      im.src = u;
+      mosaic.appendChild(im);
+    });
+
+    const main = document.createElement("div");
+    main.className = "t-main";
+    main.innerHTML = `<div class="t-title"></div><div class="t-sub"></div>`;
+    main.querySelector(".t-title").textContent = pl.name;
+    main.querySelector(".t-sub").textContent = `${pl.track_count} tracks`;
+
+    const badges = document.createElement("div");
+    badges.className = "row-gap";
+    (pl.sources || []).forEach((s) => {
+      const sp = document.createElement("span");
+      sp.className = "pill";
+      sp.textContent = sourceLabel(s);
+      badges.appendChild(sp);
+    });
+
+    const acts = document.createElement("div");
+    acts.className = "row-gap";
+    const openBtn = document.createElement("button");
+    openBtn.className = "btn small primary";
+    openBtn.textContent = "Open";
+    openBtn.onclick = () => openSavedPlaylist(pl.id);
+    const syncBtn = document.createElement("button");
+    syncBtn.className = "btn small accent";
+    syncBtn.textContent = "Sync VLC";
+    syncBtn.onclick = async () => {
+      await api(`/api/saved_playlists/${encodeURIComponent(pl.id)}/sync`, { method: "POST" });
+      switchView("downloads");
+    };
+    const delBtn = document.createElement("button");
+    delBtn.className = "btn small danger";
+    delBtn.textContent = "Delete";
+    delBtn.onclick = async () => {
+      if (!confirm(`Delete "${pl.name}"?`)) return;
+      await api(`/api/saved_playlists/${encodeURIComponent(pl.id)}`, { method: "DELETE" });
+      loadSavedPlaylists();
+    };
+    acts.append(openBtn, syncBtn, delBtn);
+    row.append(mosaic, main, badges, acts);
+    box.appendChild(row);
+  });
+}
+
+async function openSavedPlaylist(pid) {
+  switchView("saved");
+  const pl = await api(`/api/saved_playlists/${encodeURIComponent(pid)}`);
+  state.openSavedPlaylist = pl;
+  el("saved-title").textContent = pl.name;
+  el("saved-subtitle").textContent = `${pl.tracks.length} tracks • Saved cross-source playlist`;
+
+  const acts = el("saved-actions");
+  acts.innerHTML = `
+    <button id="sv-back" class="btn">← All Playlists</button>
+    <button id="sv-play" class="btn primary">Play All</button>
+    <button id="sv-queue" class="btn">Load Queue</button>
+    <button id="sv-sync" class="btn accent">Sync to VLC (+ .m3u8)</button>
+    <button id="sv-rename" class="btn">Rename</button>
+  `;
+  el("sv-back").onclick = loadSavedPlaylists;
+  el("sv-play").onclick = () => {
+    if (pl.tracks.length) playTrackFromList(pl.tracks, 0);
+  };
+  el("sv-queue").onclick = () => {
+    state.queue = pl.tracks.map((x) => ({ ...x }));
+    state.queueIndex = state.queue.length ? 0 : -1;
+    persistQueue();
+    updateQueueBadge();
+    switchView("queue");
+  };
+  el("sv-sync").onclick = async () => {
+    if (!pl.tracks.length) return;
+    await api(`/api/saved_playlists/${encodeURIComponent(pl.id)}/sync`, { method: "POST" });
+    switchView("downloads");
+  };
+  el("sv-rename").onclick = async () => {
+    const newName = window.prompt("Rename playlist:", pl.name);
+    if (!newName || !newName.trim()) return;
+    await api(`/api/saved_playlists/${encodeURIComponent(pl.id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ name: newName.trim() }),
+    });
+    openSavedPlaylist(pl.id);
+  };
+
+  const renderInner = () => {
+    renderTrackList(el("saved-content"), pl.tracks, {
+      emptyText: "Empty playlist. Click +PL on any track across Search, Artist, or Local Library to add it here.",
+      onMoveUp: async (idx) => {
+        [pl.tracks[idx - 1], pl.tracks[idx]] = [pl.tracks[idx], pl.tracks[idx - 1]];
+        await api(`/api/saved_playlists/${encodeURIComponent(pl.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ tracks: pl.tracks }),
+        });
+        renderInner();
+      },
+      onMoveDown: async (idx) => {
+        [pl.tracks[idx + 1], pl.tracks[idx]] = [pl.tracks[idx], pl.tracks[idx + 1]];
+        await api(`/api/saved_playlists/${encodeURIComponent(pl.id)}`, {
+          method: "PATCH",
+          body: JSON.stringify({ tracks: pl.tracks }),
+        });
+        renderInner();
+      },
+      onRemove: async (idx) => {
+        const updated = await api(`/api/saved_playlists/${encodeURIComponent(pl.id)}/tracks/${idx}`, { method: "DELETE" });
+        pl.tracks = updated.tracks;
+        el("saved-subtitle").textContent = `${pl.tracks.length} tracks • Saved cross-source playlist`;
+        renderInner();
+      },
+    });
+  };
+  renderInner();
+}
+
+/* +PL Quick Picker Modal */
+async function openPlaylistPicker(track) {
+  state.pendingPlaylistTrack = { ...track };
+  el("pl-modal-title").textContent = `Add "${track.title}" to Mixed Playlist`;
+  el("pl-modal-new-name").value = "";
+  el("pl-modal").classList.remove("hidden");
+
+  const list = el("pl-modal-list");
+  list.innerHTML = `<div class="muted small">Loading playlists...</div>`;
+  const data = await api("/api/saved_playlists");
+  const pls = data.playlists || [];
+  list.innerHTML = "";
+  if (!pls.length) {
+    list.innerHTML = `<div class="muted small">No saved playlists yet — create one below.</div>`;
+    return;
+  }
+  pls.forEach((pl) => {
+    const btn = document.createElement("button");
+    btn.className = "btn";
+    btn.style.textAlign = "left";
+    btn.textContent = `${pl.name} (${pl.track_count} tracks)`;
+    btn.onclick = async () => {
+      await api(`/api/saved_playlists/${encodeURIComponent(pl.id)}/tracks`, {
+        method: "POST",
+        body: JSON.stringify({ tracks: [state.pendingPlaylistTrack] }),
+      });
+      el("pl-modal").classList.add("hidden");
+    };
+    list.appendChild(btn);
+  });
+}
+
+el("pl-modal-close").onclick = () => el("pl-modal").classList.add("hidden");
+el("pl-modal").addEventListener("click", (e) => {
+  if (e.target === el("pl-modal")) el("pl-modal").classList.add("hidden");
+});
+el("pl-modal-create").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const name = el("pl-modal-new-name").value.trim();
+  if (!name || !state.pendingPlaylistTrack) return;
+  await api("/api/saved_playlists", {
+    method: "POST",
+    body: JSON.stringify({ name, tracks: [state.pendingPlaylistTrack] }),
+  });
+  el("pl-modal").classList.add("hidden");
+});
 
 async function startTrack(track) {
   initAudioDsp();
@@ -658,6 +973,7 @@ function nextTrack() {
   } else {
     return;
   }
+  persistQueue();
   startTrack(state.queue[state.queueIndex]);
 }
 
@@ -668,13 +984,19 @@ function prevTrack() {
     return;
   }
   state.queueIndex = state.queueIndex > 0 ? state.queueIndex - 1 : 0;
+  persistQueue();
   startTrack(state.queue[state.queueIndex]);
 }
 
 el("btn-play").onclick = () => {
-  if (!audio.src) return;
   initAudioDsp();
   if (state.audioCtx && state.audioCtx.state === "suspended") state.audioCtx.resume().catch(() => {});
+  if (!audio.src) {
+    if (state.queue.length && state.queueIndex >= 0) {
+      startTrack(state.queue[state.queueIndex]);
+    }
+    return;
+  }
   if (audio.paused) {
     audio.play();
     el("btn-play").textContent = "❚❚";
@@ -1206,5 +1528,6 @@ window.addEventListener("keydown", (e) => {
 
 /* Initial Load */
 buildEqUi();
+restoreQueue();
 loadSettings().catch(() => {});
 refreshDownloads().catch(() => {});
