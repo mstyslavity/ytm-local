@@ -30,8 +30,10 @@ Stream ad-free across sources, export tracks and playlists into standard **VLC-c
   - 10-band Graphic EQ (`32Hz–16kHz`) with **Per-Band** and **Smooth (Bell)** linked-band adjustment modes, built-in presets, plus **custom saved preset slots**.
   - **Glue Bus Compressor** (Threshold, Ratio, Knee, Attack, Release, Makeup Gain) + **Brickwall Master Limiter** (Ceiling) with a live transfer-curve and Gain Reduction (`GR`) meter canvas.
   - Preamp gain, stereo balance, playback speed (`0.5x–2.0x`), sleep timer, and macOS/browser MediaSession controls.
-- **Optional Local Transcription (`whisper.cpp` / `mlx-audio`)**:
-  - Transcribe tracks locally to synced `.lrc` or plain text and send straight to Lyrics/Tap-Sync or Dataset Notes. *(Requires local model download and dedicated RAM / Apple Unified Memory.)*
+- **Optional Local Transcription (`whisper.cpp` / `mlx-audio` + HuggingFace Hub)**:
+  - **0. Allocate RAM (macOS Apple Silicon)**: Set or reset wired GPU memory (`sudo sysctl iogpu.wired_limit_mb=...`) right from the Transcribe tab.
+  - **1–2. Backend & Per-Backend Local Model Selector**: Switch cleanly between `whisper.cpp` (Metal GGML `.bin`) and `mlx-audio` (Apple MLX cached HF STT models, including unquantized Whisper / `Qwen3-ASR`), with a single dropdown showing only locally downloaded models compatible with the selected backend.
+  - **3. Search HF Repos**: Search HuggingFace Hub by keyword or `owner/repo` directly and download weights into local cache/models with live progress, then send transcripts straight to Lyrics/Tap-Sync or Dataset Notes. *(Requires local model weights and dedicated RAM / Apple Unified Memory.)*
 
 ## Screenshots
 

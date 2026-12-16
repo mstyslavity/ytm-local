@@ -477,14 +477,30 @@
         </div>
       </div>
 
-      <!-- Local Transcription Tab (whisper.cpp / mlx_audio) -->
+      <!-- Local Transcription Tab (whisper.cpp / mlx_audio + HF Hub) -->
       <div id="ltab-transcribe" class="ltab">
         <div class="disclaimer-box small">
-          <strong>Local Only:</strong> Requires local model download (~75 MB &ndash; 1.6 GB) and dedicated RAM / Apple Unified Memory (VRAM). Runs locally on your hardware with zero cloud APIs.
+          <strong>Local Only:</strong> Runs 100% locally on Metal / Apple Silicon with zero cloud APIs. Large unquantized Whisper / Qwen3-ASR checkpoints require multi-GB disk downloads and sufficient RAM / wired GPU memory.
         </div>
+
+        <!-- 0. Apple Silicon Wired GPU RAM Allocation -->
+        <div class="fx-box">
+          <div class="row-gap space-between">
+            <label for="tr-vram-gb" class="small" style="color:var(--text);font-weight:600">Allocate RAM, GB:</label>
+            <span id="tr-vram-readout" class="small" style="color:var(--accent)">Checking RAM...</span>
+          </div>
+          <div class="row-gap">
+            <input id="tr-vram-gb" type="number" min="0" step="1" value="24" style="width:76px" />
+            <button id="tr-vram-btn" class="btn small">Allocate</button>
+            <button id="tr-vram-reset" class="btn small" title="Reset iogpu.wired_limit_mb=0">OS Default</button>
+          </div>
+          <div id="tr-vram-hint" class="small muted">Runs <code>sudo sysctl iogpu.wired_limit_mb=...</code> on macOS</div>
+        </div>
+
+        <!-- 1. Backend & Language -->
         <div class="two-col">
           <label class="fx-row">
-            <span>Engine</span>
+            <span>1. Backend</span>
             <select id="tr-engine" class="small">
               <option value="whisper_cpp">whisper.cpp (Metal)</option>
               <option value="mlx_audio">mlx-audio (Apple MLX)</option>
@@ -495,19 +511,26 @@
             <input id="tr-lang" type="text" value="auto" placeholder="auto, en, uk..." />
           </label>
         </div>
+
+        <!-- 2. Local Model (filtered to chosen backend only) -->
         <label class="fx-row">
-          <span>Model (.bin path or MLX repo ID)</span>
+          <span>2. Local Model (downloaded for selected backend)</span>
           <select id="tr-model-select" class="small"></select>
         </label>
-        <div class="row-gap">
-          <select id="tr-dl-key" class="small" style="flex:1">
-            <option value="tiny.en">ggml-tiny.en (~75 MB)</option>
-            <option value="base" selected>ggml-base (~142 MB)</option>
-            <option value="small">ggml-small (~466 MB)</option>
-            <option value="large-v3-turbo">ggml-large-v3-turbo (~1.6 GB)</option>
-          </select>
-          <button id="tr-dl-btn" class="btn small">Download Model</button>
+
+        <!-- 3. Search HF Repos -->
+        <div class="fx-box">
+          <div class="row-gap space-between">
+            <strong class="small">3. Search HF Repos</strong>
+            <span class="small muted">keyword or owner/repo</span>
+          </div>
+          <div class="row-gap">
+            <input id="tr-hf-query" type="text" placeholder="Search HF ggml or paste owner/repo..." style="flex:1;min-width:0" />
+            <button id="tr-hf-search-btn" class="btn small">Search</button>
+          </div>
+          <div id="tr-hf-results" class="hf-results"></div>
         </div>
+
         <button id="tr-run-btn" class="btn primary small">Transcribe Current Track</button>
         <div id="tr-status" class="small muted"></div>
         <textarea id="tr-output" class="lyr-editor" placeholder="Transcription output (LRC / plain text) appears here..."></textarea>

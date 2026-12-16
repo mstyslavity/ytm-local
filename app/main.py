@@ -133,8 +133,15 @@ class AudioCutRequest(BaseModel):
     note_mode: str = "both"
 
 
+class TranscribeVramRequest(BaseModel):
+    gb: float
+
+
 class TranscribeModelDownloadRequest(BaseModel):
-    model_key: str
+    repo_id: str = ""
+    engine: str = "whisper_cpp"
+    filename: str = ""
+    model_key: str = ""
 
 
 class TranscribeRequest(BaseModel):
@@ -757,12 +764,53 @@ def transcribe_status() -> dict[str, Any]:
     return transcribe_service.get_transcribe_status()
 
 
+@app.get("/api/transcribe/vram")
+def transcribe_vram_status() -> dict[str, Any]:
+    return transcribe_service.get_vram_info()
+
+
+@app.post("/api/transcribe/vram")
+def transcribe_vram_allocate(req: TranscribeVramRequest) -> dict[str, Any]:
+    try:
+        return transcribe_service.allocate_vram_gb(req.gb)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (ValueError, RuntimeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/api/transcribe/hf_search")
+def transcribe_hf_search(
+    q: str = Query(""),
+    engine: str = Query("whisper_cpp"),
+    limit: int = Query(18, ge=1, le=40),
+) -> dict[str, Any]:
+    try:
+        return {"items": transcribe_service.search_hf_models(query=q, engine=engine, limit=limit)}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"HuggingFace search failed: {exc}") from exc
+
+
+@app.get("/api/transcribe/download_status")
+def transcribe_download_status() -> dict[str, Any]:
+    return transcribe_service.get_download_status()
+
+
 @app.post("/api/transcribe/download_model")
 def transcribe_download_model(req: TranscribeModelDownloadRequest) -> dict[str, Any]:
+    repo_id = req.repo_id.strip()
+    filename = req.filename.strip()
+    engine = req.engine.strip() or "whisper_cpp"
+    if not repo_id and req.model_key.strip():
+        repo_id = "ggerganov/whisper.cpp"
+        filename = f"ggml-{req.model_key.strip()}.bin"
+        engine = "whisper_cpp"
     try:
-        return transcribe_service.download_whisper_model(req.model_key)
+        return transcribe_service.start_model_download(repo_id=repo_id, engine=engine, filename=filename)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Model download failed: {exc}") from exc
 

@@ -1980,53 +1980,235 @@ el("cut-save-btn").onclick = async () => {
   }
 };
 
-/* Local Transcription */
-async function loadTranscribeStatus() {
+/* Local Transcription + VRAM Allocation + HuggingFace Repo Search */
+let _trStatusCache = null;
+let _hfSearchItems = [];
+let _hfDlPollTimer = null;
+
+function renderVramInfo(vram) {
+  if (!vram || !vram.supported) {
+    el("tr-vram-readout").textContent = "macOS only";
+    return;
+  }
+  const gbInput = el("tr-vram-gb");
+  if (!gbInput.dataset.touched) {
+    gbInput.value = vram.wired_limit_mb > 0 ? Math.round(vram.wired_limit_mb / 1024) : (vram.suggested_gb || 24);
+  }
+  if (vram.max_safe_gb > 0) gbInput.max = String(vram.max_safe_gb);
+  const activeText = vram.wired_limit_mb > 0
+    ? `${vram.wired_limit_gb} GB (${vram.wired_limit_mb} MB)`
+    : "OS Default (0 MB)";
+  el("tr-vram-readout").textContent = `${activeText} / ${vram.total_gb} GB`;
+}
+
+function updateHfPlaceholder() {
+  const eng = el("tr-engine").value;
+  el("tr-hf-query").placeholder = eng === "mlx_audio"
+    ? "Search HF or paste repo (Qwen3-ASR, whisper-large-v3-mlx)..."
+    : "Search HF ggml or paste repo (ggerganov/whisper.cpp)...";
+}
+
+function renderLocalModelsForEngine(preferModelId = "") {
+  const st = _trStatusCache;
+  const eng = el("tr-engine").value;
+  const sel = el("tr-model-select");
+  const prev = preferModelId || sel.value;
+  sel.innerHTML = "";
+  const list = eng === "mlx_audio" ? (st?.mlx_models || []) : (st?.whisper_models || []);
+  if (list.length) {
+    list.forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = `${m.name} (${m.size})`;
+      sel.appendChild(opt);
+    });
+    if (prev && list.some((m) => m.id === prev)) {
+      sel.value = prev;
+    }
+  } else {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = eng === "mlx_audio"
+      ? "No local MLX STT model found — search HF below"
+      : "No local GGML .bin model found — search HF below";
+    sel.appendChild(opt);
+  }
+}
+
+async function loadTranscribeStatus(preferModelId = "") {
   try {
     const st = await api("/api/transcribe/status");
-    const sel = el("tr-model-select");
-    sel.innerHTML = "";
-    if (st.available_models?.length) {
-      st.available_models.forEach((m) => {
-        const opt = document.createElement("option");
-        opt.value = m.path;
-        opt.textContent = `${m.name} (${m.size})`;
-        sel.appendChild(opt);
-      });
-    } else {
-      const opt = document.createElement("option");
-      opt.value = "";
-      opt.textContent = "No whisper.cpp model downloaded yet";
-      sel.appendChild(opt);
+    _trStatusCache = st;
+    renderVramInfo(st.vram);
+    updateHfPlaceholder();
+    renderLocalModelsForEngine(preferModelId);
+    if (st.download_job?.status === "downloading") {
+      el("tr-status").textContent = st.download_job.message || "Downloading model...";
+      startHfDownloadPolling();
     }
-    if (st.mlx_python) {
-      const mopt = document.createElement("option");
-      mopt.value = "mlx-community/whisper-large-v3-turbo";
-      mopt.textContent = "MLX: mlx-community/whisper-large-v3-turbo";
-      sel.appendChild(mopt);
-    }
+    if (_hfSearchItems.length) renderHfResults(_hfSearchItems);
   } catch {}
 }
 
-el("tr-dl-btn").onclick = async () => {
-  const key = el("tr-dl-key").value;
-  el("tr-status").textContent = `Downloading ggml-${key}.bin (check model size)...`;
+el("tr-vram-gb").oninput = () => {
+  el("tr-vram-gb").dataset.touched = "1";
+};
+
+async function applyVramAllocation(gb) {
+  el("tr-status").textContent = `Applying sysctl iogpu.wired_limit_mb=${Math.round(gb * 1024)} (macOS admin prompt if needed)...`;
+  try {
+    const res = await api("/api/transcribe/vram", {
+      method: "POST",
+      body: JSON.stringify({ gb: Number(gb) }),
+    });
+    el("tr-vram-gb").dataset.touched = "";
+    renderVramInfo(res);
+    el("tr-status").textContent = res.wired_limit_mb > 0
+      ? `Allocated ${res.wired_limit_gb} GB (${res.wired_limit_mb} MB) wired GPU memory.`
+      : "Reset iogpu.wired_limit_mb=0 (OS Default).";
+  } catch (err) {
+    el("tr-status").textContent = `RAM allocation: ${err.message}`;
+  }
+}
+
+el("tr-vram-btn").onclick = () => {
+  const gb = Number(el("tr-vram-gb").value || 0);
+  applyVramAllocation(gb);
+};
+
+el("tr-vram-reset").onclick = () => {
+  el("tr-vram-gb").value = "0";
+  applyVramAllocation(0);
+};
+
+el("tr-engine").onchange = () => {
+  updateHfPlaceholder();
+  renderLocalModelsForEngine();
+  _hfSearchItems = [];
+  el("tr-hf-results").innerHTML = "";
+};
+
+function renderHfResults(items) {
+  const box = el("tr-hf-results");
+  box.innerHTML = "";
+  if (!items.length) {
+    box.innerHTML = `<div class="small muted">No matching HuggingFace repos found.</div>`;
+    return;
+  }
+  const st = _trStatusCache;
+  const eng = el("tr-engine").value;
+  const localIds = new Set((eng === "mlx_audio" ? st?.mlx_models : st?.whisper_models)?.flatMap((m) => [m.id, m.name]) || []);
+
+  items.forEach((item) => {
+    const row = document.createElement("div");
+    row.className = "hf-item";
+    const meta = document.createElement("div");
+    meta.className = "hf-meta";
+    const title = document.createElement("div");
+    title.className = "hf-title";
+    title.textContent = item.label || item.repo_id;
+    title.title = item.label || item.repo_id;
+    const sub = document.createElement("div");
+    sub.className = "hf-sub";
+    sub.textContent = item.subtitle || item.repo_id;
+    meta.append(title, sub);
+
+    const isInstalled = item.installed || localIds.has(item.repo_id) || localIds.has(item.label);
+    const btn = document.createElement("button");
+    btn.className = isInstalled ? "btn small" : "btn small primary";
+    btn.textContent = isInstalled ? "Installed" : "Download";
+    btn.onclick = () => startHfModelDownload(item);
+    row.append(meta, btn);
+    box.appendChild(row);
+  });
+}
+
+async function runHfSearch() {
+  const q = el("tr-hf-query").value.trim();
+  const engine = el("tr-engine").value;
+  el("tr-status").textContent = `Searching HuggingFace (${engine === "mlx_audio" ? "MLX / ASR" : "GGML .bin"})...`;
+  try {
+    const qs = new URLSearchParams({ q, engine, limit: "18" });
+    const res = await api(`/api/transcribe/hf_search?${qs.toString()}`);
+    _hfSearchItems = res.items || [];
+    renderHfResults(_hfSearchItems);
+    el("tr-status").textContent = `Found ${_hfSearchItems.length} HuggingFace result(s).`;
+  } catch (err) {
+    el("tr-status").textContent = `HF search error: ${err.message}`;
+  }
+}
+
+el("tr-hf-search-btn").onclick = runHfSearch;
+el("tr-hf-query").onkeydown = (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    runHfSearch();
+  }
+};
+
+function startHfDownloadPolling() {
+  if (_hfDlPollTimer) return;
+  _hfDlPollTimer = setInterval(async () => {
+    try {
+      const st = await api("/api/transcribe/download_status");
+      el("tr-status").textContent = st.message || st.status;
+      if (st.status === "ready") {
+        clearInterval(_hfDlPollTimer);
+        _hfDlPollTimer = null;
+        await loadTranscribeStatus(st.model_id || "");
+        await runHfSearchIfPopulated();
+      } else if (st.status === "error") {
+        clearInterval(_hfDlPollTimer);
+        _hfDlPollTimer = null;
+      }
+    } catch {
+      clearInterval(_hfDlPollTimer);
+      _hfDlPollTimer = null;
+    }
+  }, 1200);
+}
+
+async function runHfSearchIfPopulated() {
+  if (!_hfSearchItems.length) return;
+  try {
+    const qs = new URLSearchParams({
+      q: el("tr-hf-query").value.trim(),
+      engine: el("tr-engine").value,
+      limit: "18",
+    });
+    const res = await api(`/api/transcribe/hf_search?${qs.toString()}`);
+    _hfSearchItems = res.items || [];
+    renderHfResults(_hfSearchItems);
+  } catch {}
+}
+
+async function startHfModelDownload(item) {
+  el("tr-status").textContent = `Starting HF download: ${item.filename || item.repo_id}...`;
   try {
     const res = await api("/api/transcribe/download_model", {
       method: "POST",
-      body: JSON.stringify({ model_key: key }),
+      body: JSON.stringify({
+        repo_id: item.repo_id,
+        engine: item.engine || el("tr-engine").value,
+        filename: item.filename || "",
+      }),
     });
-    el("tr-status").textContent = `Model ready: ${res.name}`;
-    loadTranscribeStatus();
+    el("tr-status").textContent = res.message || "Downloading...";
+    startHfDownloadPolling();
   } catch (err) {
     el("tr-status").textContent = `Download error: ${err.message}`;
   }
-};
+}
 
 el("tr-run-btn").onclick = async () => {
   const t = state.currentTrack;
   if (!t) {
     el("tr-status").textContent = "Play or select a track first.";
+    return;
+  }
+  const modelId = el("tr-model-select").value;
+  if (!modelId) {
+    el("tr-status").textContent = "Select or download a local model for this backend first.";
     return;
   }
   el("tr-status").textContent = "Transcribing locally (uses RAM/Metal GPU)...";
@@ -2041,7 +2223,7 @@ el("tr-run-btn").onclick = async () => {
         match_query: t.match_query || `${t.artist} - ${t.title}`,
         duration_sec: t.duration_sec || 0,
         engine: el("tr-engine").value,
-        model_path_or_id: el("tr-model-select").value,
+        model_path_or_id: modelId,
         language: el("tr-lang").value.trim() || "auto",
       }),
     });

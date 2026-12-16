@@ -6,3 +6,4 @@ spotifyscraper>=3.9.0
 mutagen>=1.47.0
 httpx>=0.28.0
 python-multipart>=0.0.18
+huggingface-hub>=0.26.0
