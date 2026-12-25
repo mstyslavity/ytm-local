@@ -4082,8 +4082,23 @@ el("cut-save-btn").onclick = async () => {
 /* Local Transcription + VRAM Allocation + HuggingFace Repo Search */
 let _trStatusCache = null;
 let _hfSearchItems = [];
+let _hfSearchTotal = 0;
+let _hfSearchHasMore = false;
 let _hfDlPollTimer = null;
 let _hfActiveDlKey = "";
+
+function isGuardrailsOn() {
+  return Boolean(el("tr-guardrails")?.checked);
+}
+
+function getHfSearchLimit() {
+  return Math.max(1, Number(el("tr-hf-limit")?.value || 50));
+}
+
+function getHfMaxGb() {
+  const v = Number(el("tr-hf-max-gb")?.value || 0);
+  return Number.isFinite(v) && v > 0 ? v : 0;
+}
 
 function setDownloadBar(dlJob) {
   const bar = el("tr-dl-bar");
@@ -4116,32 +4131,65 @@ function renderVramInfo(vram) {
 }
 
 const ENGINE_UI = {
+  llama_cpp: {
+    listKey: "llama_models",
+    placeholder: "Search HF gguf (cohere, qwen3-asr, vibevoice, voxtral) or owner/repo...",
+    emptyOption: "No local .gguf model found — search HF or check ~/.lmstudio/models",
+    searchLabel: "GGUF Metal (llama.cpp)",
+    warning: "",
+  },
   whisper_cpp: {
     listKey: "whisper_models",
     placeholder: "Search HF ggml or paste repo (ggerganov/whisper.cpp)...",
     emptyOption: "No local GGML .bin model found — search HF below",
     searchLabel: "GGML .bin",
+    warning: "Warning: Legacy .bin GGML models are small and low-accuracy (<40% on complex vocals/music). Prefer llama.cpp (.gguf Metal), mlx-audio, or transformers.",
   },
   mlx_audio: {
     listKey: "mlx_models",
     placeholder: "Search MLX STT or paste repo (mlx-community/whisper-large-v3-turbo)...",
     emptyOption: "No local MLX STT model found — search HF below",
     searchLabel: "MLX STT",
+    warning: "",
   },
   transformers: {
     listKey: "transformers_models",
-    placeholder: "Search HF ASR or paste repo (bosonai/higgs-audio-v3-8b-stt, openai/whisper-large-v3)...",
+    placeholder: "Search HF ASR or paste repo (CohereLabs/cohere-transcribe-2.0, bosonai/higgs-audio-v3-8b-stt)...",
     emptyOption: "No local HF Transformers audio model found — search HF below",
     searchLabel: "HF Transformers Audio",
+    warning: "",
   },
 };
 
 function getEngineUi(eng) {
-  return ENGINE_UI[eng] || ENGINE_UI.whisper_cpp;
+  return ENGINE_UI[eng] || ENGINE_UI.llama_cpp;
+}
+
+function updateEngineNote() {
+  const noteEl = el("tr-engine-note");
+  if (!noteEl) return;
+  const eng = el("tr-engine").value;
+  const ui = getEngineUi(eng);
+  if (ui.warning) {
+    noteEl.className = "engine-note small";
+    noteEl.textContent = ui.warning;
+    return;
+  }
+  if (eng === "llama_cpp") {
+    const srv = _trStatusCache?.llama_server;
+    noteEl.className = srv ? "engine-note info small" : "engine-note small";
+    noteEl.textContent = srv
+      ? `Metal runtime ready: ${srv} (pairs .gguf + mmproj automatically)`
+      : "Metal llama-server binary not detected in ~/.ytm_player/bin/llama_metal, LM Studio, or PATH.";
+    return;
+  }
+  noteEl.className = "engine-note small hidden";
+  noteEl.textContent = "";
 }
 
 function updateHfPlaceholder() {
   el("tr-hf-query").placeholder = getEngineUi(el("tr-engine").value).placeholder;
+  updateEngineNote();
 }
 
 function renderLocalModelsForEngine(preferModelId = "") {
@@ -4172,7 +4220,8 @@ function renderLocalModelsForEngine(preferModelId = "") {
 
 async function loadTranscribeStatus(preferModelId = "") {
   try {
-    const st = await api("/api/transcribe/status");
+    const qs = new URLSearchParams({ guardrails: String(isGuardrailsOn()) });
+    const st = await api(`/api/transcribe/status?${qs.toString()}`);
     _trStatusCache = st;
     renderVramInfo(st.vram);
     updateHfPlaceholder();
@@ -4217,11 +4266,35 @@ el("tr-vram-reset").onclick = () => {
   applyVramAllocation(0);
 };
 
+function updateHfMoreBar() {
+  const row = el("tr-hf-more-row");
+  const cnt = el("tr-hf-count");
+  const btn = el("tr-hf-load-more-btn");
+  if (!row || !cnt || !btn) return;
+  if (!_hfSearchItems.length) {
+    row.classList.add("hidden");
+    return;
+  }
+  row.classList.remove("hidden");
+  cnt.textContent = _hfSearchTotal > 0
+    ? `Showing ${_hfSearchItems.length} / ${_hfSearchTotal}`
+    : `Showing ${_hfSearchItems.length}`;
+  if (_hfSearchHasMore) {
+    btn.classList.remove("hidden");
+    btn.textContent = `Load More (+${getHfSearchLimit()}) ↓`;
+  } else {
+    btn.classList.add("hidden");
+  }
+}
+
 el("tr-engine").onchange = () => {
   updateHfPlaceholder();
   renderLocalModelsForEngine();
   _hfSearchItems = [];
+  _hfSearchTotal = 0;
+  _hfSearchHasMore = false;
   el("tr-hf-results").innerHTML = "";
+  updateHfMoreBar();
 };
 
 function renderHfResults(items) {
@@ -4229,16 +4302,18 @@ function renderHfResults(items) {
   box.innerHTML = "";
   if (!items.length) {
     box.innerHTML = `<div class="small muted">No matching HuggingFace repos found.</div>`;
+    updateHfMoreBar();
     return;
   }
   const st = _trStatusCache;
   const eng = el("tr-engine").value;
   const listKey = getEngineUi(eng).listKey;
-  const localIds = new Set((st?.[listKey] || []).flatMap((m) => [m.id, m.name]));
+  const localItems = st?.[listKey] || [];
+  const localIds = new Set(localItems.flatMap((m) => [m.id, m.name, m.repo_id].filter(Boolean)));
 
   items.forEach((item) => {
     const row = document.createElement("div");
-    row.className = "hf-item";
+    row.className = item.compatible === false ? "hf-item unverified" : "hf-item";
     const meta = document.createElement("div");
     meta.className = "hf-meta";
     const title = document.createElement("div");
@@ -4250,46 +4325,120 @@ function renderHfResults(items) {
     sub.textContent = item.subtitle || item.repo_id;
     meta.append(title, sub);
 
-    const itemKey = `${item.repo_id}::${item.filename || ""}`;
-    const isDownloadingThis = _hfActiveDlKey && _hfActiveDlKey === itemKey;
-    const isInstalled = item.installed || localIds.has(item.repo_id) || localIds.has(item.label);
+    const installedFiles = new Set([
+      ...(item.installed_filenames || []),
+      ...localItems.filter((m) => m.repo_id && m.repo_id === item.repo_id && m.filename).map((m) => m.filename),
+    ]);
+
     const btn = document.createElement("button");
-    if (isDownloadingThis) {
-      btn.className = "btn small danger";
-      btn.textContent = "Stop";
-      btn.onclick = () => stopHfModelDownload();
-    } else {
-      btn.className = isInstalled ? "btn small" : "btn small primary";
-      btn.textContent = isInstalled ? "Installed" : "Download";
-      btn.onclick = () => startHfModelDownload(item);
+    function refreshItemAction() {
+      const itemKey = `${item.repo_id}::${item.filename || ""}`;
+      const isDownloadingThis = _hfActiveDlKey && _hfActiveDlKey === itemKey;
+      const isInstalled = item.variants?.length
+        ? installedFiles.has(item.filename)
+        : (item.installed || localIds.has(item.repo_id) || localIds.has(item.label));
+      if (isDownloadingThis) {
+        btn.className = "btn small danger";
+        btn.textContent = "Stop";
+        btn.onclick = () => stopHfModelDownload();
+      } else {
+        btn.className = isInstalled ? "btn small" : "btn small primary";
+        btn.textContent = isInstalled ? "Installed" : "Download";
+        btn.onclick = () => startHfModelDownload(item);
+      }
     }
+
+    if (Array.isArray(item.variants) && item.variants.length) {
+      const qSel = document.createElement("select");
+      qSel.className = "small hf-quant-select";
+      item.variants.forEach((v) => {
+        const opt = document.createElement("option");
+        opt.value = v.filename;
+        opt.textContent = v.label || v.filename;
+        if (v.filename === item.filename) opt.selected = true;
+        qSel.appendChild(opt);
+      });
+      qSel.onchange = () => {
+        item.filename = qSel.value;
+        refreshItemAction();
+      };
+      meta.appendChild(qSel);
+    }
+
+    refreshItemAction();
     row.append(meta, btn);
     box.appendChild(row);
   });
+  updateHfMoreBar();
 }
 
-async function runHfSearch() {
+async function runHfSearch(append = false) {
   const q = el("tr-hf-query").value.trim();
   const engine = el("tr-engine").value;
   const sort = el("tr-hf-sort").value;
-  el("tr-status").textContent = `Searching HuggingFace (${getEngineUi(engine).searchLabel})...`;
+  const limit = getHfSearchLimit();
+  const offset = append === true ? _hfSearchItems.length : 0;
+  const guardrails = isGuardrailsOn();
+  const maxGb = getHfMaxGb();
+  el("tr-status").textContent = append === true
+    ? `Loading more HuggingFace repos (${getEngineUi(engine).searchLabel})...`
+    : `Searching HuggingFace (${getEngineUi(engine).searchLabel})...`;
   try {
-    const qs = new URLSearchParams({ q, engine, sort, limit: "18" });
+    const qs = new URLSearchParams({
+      q,
+      engine,
+      sort,
+      limit: String(limit),
+      offset: String(offset),
+      guardrails: String(guardrails),
+      max_size_gb: String(maxGb),
+    });
     const res = await api(`/api/transcribe/hf_search?${qs.toString()}`);
-    _hfSearchItems = res.items || [];
+    const batch = res.items || [];
+    if (append === true) {
+      const seen = new Set(_hfSearchItems.map((x) => `${x.repo_id}::${x.filename || ""}`));
+      for (const it of batch) {
+        const k = `${it.repo_id}::${it.filename || ""}`;
+        if (!seen.has(k)) {
+          seen.add(k);
+          _hfSearchItems.push(it);
+        }
+      }
+    } else {
+      _hfSearchItems = batch;
+    }
+    _hfSearchTotal = Number(res.total ?? _hfSearchItems.length);
+    _hfSearchHasMore = Boolean(res.has_more);
     renderHfResults(_hfSearchItems);
-    el("tr-status").textContent = `Found ${_hfSearchItems.length} HuggingFace result(s).`;
+    el("tr-status").textContent = `Showing ${_hfSearchItems.length} of ${_hfSearchTotal} HuggingFace result(s).`;
   } catch (err) {
     el("tr-status").textContent = `HF search error: ${err.message}`;
   }
 }
 
-el("tr-hf-search-btn").onclick = runHfSearch;
-el("tr-hf-sort").onchange = runHfSearch;
+el("tr-hf-search-btn").onclick = () => runHfSearch(false);
+el("tr-hf-sort").onchange = () => runHfSearch(false);
+el("tr-hf-limit").onchange = () => {
+  if (_hfSearchItems.length) runHfSearch(false);
+};
+el("tr-hf-max-gb").onchange = () => {
+  if (_hfSearchItems.length) runHfSearch(false);
+};
+el("tr-guardrails").onchange = async () => {
+  await loadTranscribeStatus();
+  if (_hfSearchItems.length) await runHfSearch(false);
+};
+el("tr-hf-load-more-btn").onclick = () => runHfSearch(true);
+el("tr-hf-expand-height-btn").onclick = () => {
+  const box = el("tr-hf-results");
+  if (!box) return;
+  const expanded = box.classList.toggle("expanded");
+  el("tr-hf-expand-height-btn").textContent = expanded ? "↕ Collapse" : "↕ Expand";
+};
 el("tr-hf-query").onkeydown = (e) => {
   if (e.key === "Enter") {
     e.preventDefault();
-    runHfSearch();
+    runHfSearch(false);
   }
 };
 
@@ -4326,10 +4475,15 @@ async function runHfSearchIfPopulated() {
       q: el("tr-hf-query").value.trim(),
       engine: el("tr-engine").value,
       sort: el("tr-hf-sort").value,
-      limit: "18",
+      limit: String(Math.max(getHfSearchLimit(), _hfSearchItems.length)),
+      offset: "0",
+      guardrails: String(isGuardrailsOn()),
+      max_size_gb: String(getHfMaxGb()),
     });
     const res = await api(`/api/transcribe/hf_search?${qs.toString()}`);
     _hfSearchItems = res.items || [];
+    _hfSearchTotal = Number(res.total ?? _hfSearchItems.length);
+    _hfSearchHasMore = Boolean(res.has_more);
     renderHfResults(_hfSearchItems);
   } catch {}
 }

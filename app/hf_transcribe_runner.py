@@ -52,6 +52,7 @@ def _validate_checkpoint(model_dir: Path, cfg: dict[str, Any]) -> None:
     has_nemo = any(name.endswith(".nemo") for name in files)
     has_onnx = any(name.endswith(".onnx") for name in files)
     has_npz = any(name.endswith(".npz") for name in files)
+    has_oasr = any(name.endswith(".oasr") for name in files)
 
     quant = cfg.get("quantization") or cfg.get("quantization_config") or {}
     is_mlx_quant = (
@@ -66,6 +67,12 @@ def _validate_checkpoint(model_dir: Path, cfg: dict[str, Any]) -> None:
             "Switch Backend to `mlx-audio (Apple MLX)`."
         )
     if not has_torch_weights:
+        if has_oasr:
+            raise RuntimeError(
+                "This repo distributes `.oasr` weights for OpenASR (`openasr`), not HuggingFace Transformers PyTorch "
+                "(`.safetensors` + `config.json`). For Cohere Transcribe on Transformers, download "
+                "`CohereLabs/cohere-transcribe-2.0` (open access) or `CohereLabs/cohere-transcribe-03-2026`."
+            )
         if has_nemo:
             raise RuntimeError(
                 "This repo distributes a NeMo (`.nemo`) archive without PyTorch/Transformers safetensors weights; "

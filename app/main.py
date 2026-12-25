@@ -983,10 +983,10 @@ def cut_local_audio(req: AudioCutRequest) -> dict[str, Any]:
 
 
 @app.get("/api/transcribe/status")
-def transcribe_status() -> dict[str, Any]:
+def transcribe_status(guardrails: bool = Query(False)) -> dict[str, Any]:
     if transcribe_service is None:
         return {"available": False, "detail": "Transcription disabled on mobile build."}
-    return transcribe_service.get_transcribe_status()
+    return transcribe_service.get_transcribe_status(guardrails=guardrails)
 
 
 @app.get("/api/transcribe/vram")
@@ -1012,13 +1012,24 @@ def transcribe_vram_allocate(req: TranscribeVramRequest) -> dict[str, Any]:
 def transcribe_hf_search(
     q: str = Query(""),
     engine: str = Query("whisper_cpp"),
-    sort: str = Query("downloads"),
-    limit: int = Query(18, ge=1, le=40),
+    sort: str = Query("relevance"),
+    limit: int = Query(50, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    guardrails: bool = Query(False),
+    max_size_gb: float = Query(0.0, ge=0.0),
 ) -> dict[str, Any]:
     if transcribe_service is None:
         raise HTTPException(status_code=503, detail="Transcription unavailable on mobile.")
     try:
-        return {"items": transcribe_service.search_hf_models(query=q, engine=engine, sort_by=sort, limit=limit)}
+        return transcribe_service.search_hf_models_paged(
+            query=q,
+            engine=engine,
+            sort_by=sort,
+            limit=limit,
+            offset=offset,
+            guardrails=guardrails,
+            max_size_gb=max_size_gb,
+        )
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"HuggingFace search failed: {exc}") from exc
 
@@ -1048,7 +1059,7 @@ def transcribe_download_model(req: TranscribeModelDownloadRequest) -> dict[str, 
         repo_id = "ggerganov/whisper.cpp"
         filename = f"ggml-{req.model_key.strip()}.bin"
         engine = "whisper_cpp"
-    if engine not in {"whisper_cpp", "mlx_audio", "transformers"}:
+    if engine not in {"whisper_cpp", "llama_cpp", "mlx_audio", "transformers"}:
         raise HTTPException(status_code=400, detail=f"Unsupported engine: {engine}")
     try:
         return transcribe_service.start_model_download(repo_id=repo_id, engine=engine, filename=filename)

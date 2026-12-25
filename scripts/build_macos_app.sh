@@ -75,12 +75,16 @@ if [ -n "$ICON_ARG" ] || [ ! -f "$ICNS_PATH" ]; then
     --out-icns "$ICNS_PATH"
 fi
 
-# Fast hot-patch sync mode: update app/static inside existing bundle & re-sign in <1s
+# Fast hot-patch sync mode: update app/static & llama_metal inside existing bundle & re-sign in <1s
 if [ "$SYNC_ONLY" -eq 1 ] && [ -d "$APP_DIR/Contents/Resources/python" ] && [ -x "$MACOS_DIR/YTMLocal" ]; then
   echo "Hot-syncing backend & static assets into existing ${APP_NAME}.app..."
   rsync -a --delete --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store' \
     "$ROOT_DIR/app" "$ROOT_DIR/static" "$ROOT_DIR/requirements.txt" \
     "$BACKEND_DIR/"
+  if [ -d "$HOME/.ytm_player/bin/llama_metal" ]; then
+    rsync -a --delete "$HOME/.ytm_player/bin/llama_metal/" "$RES_DIR/llama_metal/"
+    find "$RES_DIR/llama_metal" -type f \( -name '*.dylib' -o -name 'llama-server' \) -exec codesign --force --sign - {} \;
+  fi
   codesign --force --deep --sign - "$APP_DIR"
   echo "Synced: $APP_DIR"
   if [ "$INSTALL_TO_APPS" -eq 1 ]; then
@@ -158,6 +162,11 @@ rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '.DS_Store' \
   "$ROOT_DIR/app" "$ROOT_DIR/static" "$ROOT_DIR/requirements.txt" \
   "$BACKEND_DIR/"
 
+# 4b. Copy self-contained Metal llama-server runtime if available
+if [ -d "$HOME/.ytm_player/bin/llama_metal" ]; then
+  rsync -a --delete "$HOME/.ytm_player/bin/llama_metal/" "$RES_DIR/llama_metal/"
+fi
+
 # 5. Bundle standalone relocatable Python + backend dependencies (no external symlinks)
 echo "Bundling standalone Python runtime and backend dependencies..."
 PYTHON_BUNDLE_DIR="$RES_DIR/python"
@@ -196,7 +205,7 @@ else
 fi
 
 # 6. Ad-hoc sign all Mach-O binaries inside the bundle, then sign bundle strictly
-find "$CONTENTS_DIR" -type f \( -name '*.dylib' -o -name '*.so' \) -exec codesign --force --sign - {} \;
+find "$CONTENTS_DIR" -type f \( -name '*.dylib' -o -name '*.so' -o -name 'llama-server' \) -exec codesign --force --sign - {} \;
 codesign --force --deep --sign - "$APP_DIR"
 
 echo "Built: $APP_DIR ($(du -sh "$APP_DIR" | awk '{print $1}'))"

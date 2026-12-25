@@ -739,10 +739,10 @@
         </div>
       </div>
 
-      <!-- Local Transcription Tab (whisper.cpp / mlx_audio / transformers + HF Hub) -->
+      <!-- Local Transcription Tab (whisper.cpp / llama.cpp GGUF / mlx_audio / transformers + HF Hub) -->
       <div id="ltab-transcribe" class="ltab">
         <div class="disclaimer-box small">
-          <strong>Local Only:</strong> Runs 100% locally on Metal / Apple Silicon (GGML, MLX, or PyTorch MPS/CPU via <code>transformers</code>) with zero cloud APIs. Large checkpoints require multi-GB disk downloads and sufficient RAM / wired GPU memory.
+          <strong>Local Only:</strong> Runs 100% locally on Metal / Apple Silicon (GGUF via <code>llama.cpp</code> Metal, MLX, PyTorch MPS/CPU via <code>transformers</code>, or legacy GGML) with zero cloud APIs. Large checkpoints require multi-GB disk downloads and sufficient RAM / wired GPU memory.
         </div>
 
         <!-- 0. Apple Silicon Wired GPU RAM Allocation -->
@@ -764,9 +764,10 @@
           <label class="fx-row">
             <span>1. Backend</span>
             <select id="tr-engine" class="small">
-              <option value="whisper_cpp">whisper.cpp (Metal)</option>
+              <option value="llama_cpp">llama.cpp (.gguf Metal + mmproj)</option>
               <option value="mlx_audio">mlx-audio (Apple MLX)</option>
               <option value="transformers">transformers (HF PyTorch / MPS)</option>
+              <option value="whisper_cpp">whisper.cpp (GGML .bin — small/low accuracy)</option>
             </select>
           </label>
           <label class="fx-row">
@@ -774,6 +775,7 @@
             <input id="tr-lang" type="text" value="auto" placeholder="auto, en, uk..." />
           </label>
         </div>
+        <div id="tr-engine-note" class="engine-note small hidden"></div>
 
         <!-- 2. Local Model (filtered to chosen backend only) -->
         <label class="fx-row">
@@ -794,19 +796,48 @@
           <div class="row-gap space-between">
             <span class="small muted">Sort by</span>
             <select id="tr-hf-sort" class="small" style="flex:1">
-              <option value="downloads" selected>Most Downloaded</option>
+              <option value="relevance" selected>Relevance (HF Default)</option>
+              <option value="downloads">Most Downloaded</option>
+              <option value="params_desc">Parameters: Most &rarr; Least</option>
+              <option value="params_asc">Parameters: Least &rarr; Most</option>
               <option value="size_desc">Size: Biggest &rarr; Smallest</option>
               <option value="size_asc">Size: Smallest &rarr; Biggest</option>
               <option value="last_modified">Date Updated (Newest)</option>
               <option value="created_at">Date Created (Newest)</option>
               <option value="trending">Trending</option>
+              <option value="likes">Most Liked</option>
             </select>
+          </div>
+          <div class="hf-controls-grid">
+            <label class="small muted row-gap" title="Results per page">
+              <span>Show</span>
+              <select id="tr-hf-limit" class="small">
+                <option value="25">25</option>
+                <option value="50" selected>50</option>
+                <option value="100">100</option>
+                <option value="200">200</option>
+                <option value="400">400</option>
+              </select>
+            </label>
+            <label class="small muted row-gap" title="Optional size filter in GB (0 = Unlimited)">
+              <span>Max GB</span>
+              <input id="tr-hf-max-gb" type="number" min="0" step="0.5" value="0" style="width:62px" class="small" />
+            </label>
+            <label class="small row-gap" title="OFF by default: show & detect all cached/Hub models; turn ON to restrict strictly to compatible STT models">
+              <input id="tr-guardrails" type="checkbox" />
+              <span>Guardrails</span>
+            </label>
+            <button id="tr-hf-expand-height-btn" class="btn small ghost" type="button" title="Toggle expanded list height">&#x21F5; Expand</button>
           </div>
           <div id="tr-dl-bar" class="hf-dl-bar hidden">
             <span id="tr-dl-bar-msg" class="small" style="flex:1;min-width:0;word-break:break-word">Downloading...</span>
             <button id="tr-hf-stop-btn" class="btn small danger">Stop</button>
           </div>
           <div id="tr-hf-results" class="hf-results"></div>
+          <div id="tr-hf-more-row" class="row-gap space-between hidden">
+            <span id="tr-hf-count" class="small muted"></span>
+            <button id="tr-hf-load-more-btn" class="btn small" type="button">Load More &darr;</button>
+          </div>
         </div>
 
         <button id="tr-run-btn" class="btn primary small">Transcribe Current Track</button>
