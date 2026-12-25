@@ -344,7 +344,7 @@ def get_apple_music_artist(artist_id_or_url: str, storefront: str = "us") -> dic
                 if trk:
                     top_songs.append(trk)
         elif kind == "squareLockup":
-            is_album_sec = "Albums-SquareLockupSection" in sid or "LiveAlbums" in sid
+            is_album_sec = "Albums-SquareLockupSection" in sid or "LiveAlbums" in sid or "CompilationAlbums" in sid
             is_single_sec = "ArtistSingles" in sid
             if not (is_album_sec or is_single_sec):
                 continue
@@ -356,13 +356,16 @@ def get_apple_music_artist(artist_id_or_url: str, storefront: str = "us") -> dic
                 tlinks = it.get("titleLinks") or []
                 slinks = it.get("subtitleLinks") or []
                 title = (tlinks[0].get("title") if tlinks else None) or it.get("title") or "Release"
-                year = (slinks[0].get("title") if slinks else "") or ""
+                raw_year = (slinks[0].get("title") if slinks else "") or ""
+                base_type = "Single" if is_single_sec else ("Live" if "LiveAlbums" in sid else ("Compilation" if "CompilationAlbums" in sid else "Album"))
+                disp_type, cat = sources_service.classify_release(title, base_type)
                 entry = {
                     "id": aurl,
                     "source_kind": "am",
                     "title": title,
-                    "year": str(year)[:4],
-                    "type": "Single" if is_single_sec else "Album",
+                    "year": sources_service.extract_year(raw_year) or sources_service.extract_year(title),
+                    "type": disp_type,
+                    "category": cat,
                     "thumbnail_url": _extract_artwork(it) or thumb,
                 }
                 if is_single_sec:

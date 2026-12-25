@@ -3,21 +3,23 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Any
 
-DATA_DIR = Path.home() / ".ytm_player"
+DATA_DIR = Path(os.environ.get("YTM_DATA_DIR", str(Path.home() / ".ytm_player")))
 DB_PATH = DATA_DIR / "library.db"
 SETTINGS_PATH = DATA_DIR / "settings.json"
 AUTH_HEADERS_PATH = DATA_DIR / "headers_auth.json"
 APPLE_AUTH_PATH = DATA_DIR / "apple_auth.json"
 STREAM_CACHE_DIR = DATA_DIR / "stream_cache"
 MODELS_DIR = DATA_DIR / "models"
-DEFAULT_DOWNLOAD_DIR = Path.home() / "Music" / "YTM_Library"
+DEFAULT_DOWNLOAD_DIR = Path(os.environ.get("YTM_DOWNLOAD_DIR", str(Path.home() / "Music" / "YTM_Library")))
 
-SUPPORTED_FORMATS = ("m4a", "mp3", "opus", "flac")
-SUPPORTED_QUALITIES = ("128k", "192k", "256k", "320k")
-LOCAL_AUDIO_EXTS = {".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav", ".aac"}
+SUPPORTED_FORMATS = ("auto", "m4a", "mp3", "opus", "flac")
+SUPPORTED_STREAM_FORMATS = ("auto", "m4a", "opus", "mp3")
+SUPPORTED_QUALITIES = ("auto", "high", "medium", "low", "128k", "192k", "256k", "320k")
+LOCAL_AUDIO_EXTS = {".m4a", ".mp3", ".opus", ".ogg", ".flac", ".wav", ".aac", ".webm"}
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "download_dir": str(DEFAULT_DOWNLOAD_DIR),
@@ -25,9 +27,17 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "extra_local_dirs": [],
     "audio_format": "m4a",
     "audio_quality": "256k",
+    "playback_quality": "auto",
+    "playback_format": "auto",
+    "sync_download_quality": True,
+    "crossfade_sec": 0.0,
+    "normalize_playback": False,
     "write_lrc_sidecar": True,
     "embed_lyrics": True,
     "loudnorm_export": False,
+    "discogs_token": "",
+    "lastfm_api_key": "",
+    "spotify_sp_dc": "",
 }
 
 
@@ -68,8 +78,12 @@ def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
             continue
         if k == "audio_format" and v not in SUPPORTED_FORMATS:
             raise ValueError(f"Unsupported format: {v}")
-        if k == "audio_quality" and v not in SUPPORTED_QUALITIES:
+        if k == "playback_format" and v not in SUPPORTED_STREAM_FORMATS:
+            raise ValueError(f"Unsupported playback format: {v}")
+        if k in {"audio_quality", "playback_quality"} and v not in SUPPORTED_QUALITIES:
             raise ValueError(f"Unsupported quality: {v}")
+        if k == "crossfade_sec":
+            v = max(0.0, min(12.0, float(v)))
         if k == "download_dir":
             v = str(Path(str(v)).expanduser())
         if k == "dataset_dir":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import threading
@@ -90,6 +91,25 @@ def init_db() -> None:
                 position INTEGER NOT NULL,
                 track_json TEXT NOT NULL,
                 added_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS favorites (
+                id TEXT PRIMARY KEY,
+                source_kind TEXT NOT NULL,
+                kind TEXT NOT NULL DEFAULT 'artist',
+                name TEXT NOT NULL,
+                url TEXT NOT NULL,
+                subtitle TEXT DEFAULT '',
+                thumbnail_url TEXT DEFAULT '',
+                note TEXT DEFAULT '',
+                created_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS waveform_cache (
+                track_key TEXT PRIMARY KEY,
+                peaks_json TEXT NOT NULL,
+                duration_sec REAL DEFAULT 0,
+                updated_at REAL NOT NULL
             );
             """
         )
@@ -437,3 +457,124 @@ def delete_saved_playlist(playlist_id: str) -> bool:
     with _LOCK, _connect() as conn:
         cur = conn.execute("DELETE FROM playlists WHERE id = ?", (playlist_id,))
     return cur.rowcount > 0
+
+
+def make_favorite_id(source_kind: str, url_or_id: str) -> str:
+    """Compute a stable canonical favorite key from platform + canonical profile ID/URL."""
+    key = f"{(source_kind or 'ytm').strip().lower()}|{(url_or_id or '').strip()}"
+    return "fav_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+
+
+def list_favorites(source_kind: str = "") -> list[dict[str, Any]]:
+    """List followed artists, labels, channels, and profiles across all platforms."""
+    with _LOCK, _connect() as conn:
+        if source_kind and source_kind != "all":
+            rows = conn.execute(
+                "SELECT * FROM favorites WHERE source_kind = ? ORDER BY created_at DESC",
+                (source_kind,),
+            ).fetchall()
+        else:
+            rows = conn.execute("SELECT * FROM favorites ORDER BY created_at DESC").fetchall()
+    return [dict(r) for r in rows]
+
+
+def is_favorite(source_kind: str = "", url_or_id: str = "", fav_id: str = "") -> dict[str, Any] | None:
+    """Check whether a profile/artist/label is currently favorited."""
+    fid = fav_id or make_favorite_id(source_kind, url_or_id)
+    with _LOCK, _connect() as conn:
+        row = conn.execute("SELECT * FROM favorites WHERE id = ?", (fid,)).fetchone()
+        if row is None and url_or_id:
+            row = conn.execute("SELECT * FROM favorites WHERE url = ?", (url_or_id.strip(),)).fetchone()
+    return dict(row) if row else None
+
+
+def upsert_favorite(item: dict[str, Any]) -> dict[str, Any]:
+    """Follow / save a multi-platform artist, label, channel, or profile."""
+    sk = str(item.get("source_kind") or "ytm").strip().lower()
+    url = str(item.get("url") or item.get("id") or "").strip()
+    if not url:
+        raise ValueError("Favorite profile requires url or id.")
+    fid = str(item.get("id") or "").strip()
+    if not fid.startswith("fav_"):
+        fid = make_favorite_id(sk, url)
+    now = time.time()
+    rec = {
+        "id": fid,
+        "source_kind": sk,
+        "kind": str(item.get("kind") or "artist").strip(),
+        "name": str(item.get("name") or url).strip(),
+        "url": url,
+        "subtitle": str(item.get("subtitle") or "").strip(),
+        "thumbnail_url": str(item.get("thumbnail_url") or "").strip(),
+        "note": str(item.get("note") or "").strip(),
+        "created_at": now,
+    }
+    with _LOCK, _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO favorites (id, source_kind, kind, name, url, subtitle, thumbnail_url, note, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET
+                kind=excluded.kind,
+                name=excluded.name,
+                url=excluded.url,
+                subtitle=COALESCE(NULLIF(excluded.subtitle, ''), favorites.subtitle),
+                thumbnail_url=COALESCE(NULLIF(excluded.thumbnail_url, ''), favorites.thumbnail_url),
+                note=CASE WHEN excluded.note != '' THEN excluded.note ELSE favorites.note END
+            """,
+            (
+                rec["id"],
+                rec["source_kind"],
+                rec["kind"],
+                rec["name"],
+                rec["url"],
+                rec["subtitle"],
+                rec["thumbnail_url"],
+                rec["note"],
+                now,
+            ),
+        )
+    return is_favorite(fav_id=fid) or rec
+
+
+def delete_favorite(fav_id: str = "", source_kind: str = "", url_or_id: str = "") -> bool:
+    """Unfollow / remove a favorite profile."""
+    fid = fav_id if fav_id.startswith("fav_") else make_favorite_id(source_kind, url_or_id or fav_id)
+    with _LOCK, _connect() as conn:
+        cur = conn.execute("DELETE FROM favorites WHERE id = ?", (fid,))
+        if cur.rowcount == 0 and url_or_id:
+            cur = conn.execute("DELETE FROM favorites WHERE url = ?", (url_or_id.strip(),))
+    return cur.rowcount > 0
+
+
+def get_cached_waveform(track_key: str) -> dict[str, Any] | None:
+    """Fetch cached waveform amplitude peaks for a track."""
+    if not track_key:
+        return None
+    with _LOCK, _connect() as conn:
+        row = conn.execute("SELECT * FROM waveform_cache WHERE track_key = ?", (track_key,)).fetchone()
+    if not row:
+        return None
+    try:
+        peaks = json.loads(row["peaks_json"])
+    except Exception:
+        return None
+    return {"track_key": track_key, "peaks": peaks, "duration_sec": float(row["duration_sec"] or 0)}
+
+
+def upsert_waveform(track_key: str, peaks: list[float], duration_sec: float = 0.0) -> None:
+    """Persist computed waveform bars for fast subsequent renders."""
+    if not track_key or not peaks:
+        return
+    with _LOCK, _connect() as conn:
+        conn.execute(
+            """
+            INSERT INTO waveform_cache (track_key, peaks_json, duration_sec, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(track_key) DO UPDATE SET
+                peaks_json=excluded.peaks_json,
+                duration_sec=excluded.duration_sec,
+                updated_at=excluded.updated_at
+            """,
+            (track_key, json.dumps(peaks), float(duration_sec or 0), time.time()),
+        )

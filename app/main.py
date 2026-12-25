@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import mimetypes
+import os
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -20,13 +21,20 @@ from . import (
     apple_music_service,
     config,
     db,
+    discover_service,
+    eq_service,
     info_dataset_service,
     lyrics_service,
     media_tags,
     sources_service,
-    transcribe_service,
+    split_service,
     ytm_service,
 )
+
+try:
+    from . import transcribe_service
+except Exception:
+    transcribe_service = None  # type: ignore[assignment]
 
 _STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 _DOWNLOAD_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=2)
@@ -43,15 +51,75 @@ async def lifespan(_: FastAPI):
 app = FastAPI(title="YTM Local Player", version="0.2.0", lifespan=lifespan)
 
 
+@app.middleware("http")
+async def no_cache_ui_headers(request: Request, call_next):
+    response = await call_next(request)
+    p = request.url.path
+    if p == "/" or p.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return response
+
+
 class SettingsPatch(BaseModel):
     download_dir: str | None = None
     dataset_dir: str | None = None
     extra_local_dirs: list[str] | None = None
     audio_format: str | None = None
     audio_quality: str | None = None
+    playback_quality: str | None = None
+    playback_format: str | None = None
+    sync_download_quality: bool | None = None
+    crossfade_sec: float | None = None
+    normalize_playback: bool | None = None
     write_lrc_sidecar: bool | None = None
     embed_lyrics: bool | None = None
     loudnorm_export: bool | None = None
+    discogs_token: str | None = None
+    lastfm_api_key: str | None = None
+    spotify_sp_dc: str | None = None
+
+
+class EqImportRequest(BaseModel):
+    filename: str = ""
+    content: str = ""
+
+
+class AutoEqFetchRequest(BaseModel):
+    name: str = ""
+    rel: str = ""
+
+
+class FavoriteRequest(BaseModel):
+    id: str = ""
+    source_kind: str = "ytm"
+    kind: str = "artist"
+    name: str
+    url: str
+    subtitle: str = ""
+    thumbnail_url: str = ""
+    note: str = ""
+
+
+class RadioRequest(BaseModel):
+    mode: str = "similar_1_9"
+    seed_track: dict[str, Any]
+    exclude_ids: list[str] = []
+    count: int = 10
+
+
+class SplitDownloadRequest(BaseModel):
+    id: str = ""
+    video_id: str = ""
+    source_url: str = ""
+    source_kind: str = "ytm"
+    match_query: str = ""
+    title: str = "Album"
+    artist: str = "Unknown Artist"
+    album: str = ""
+    thumbnail_url: str = ""
+    tracklist_text: str = ""
+    snap: bool = True
+    split_artist: str = ""
 
 
 class AuthPayload(BaseModel):
@@ -159,7 +227,12 @@ class TranscribeRequest(BaseModel):
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "authenticated": ytm_service.is_authenticated()}
+    return {
+        "ok": True,
+        "authenticated": ytm_service.is_authenticated(),
+        "is_android": bool(os.environ.get("YTM_ANDROID")),
+        "has_ffmpeg": ytm_service._detect_ffmpeg() is not None,
+    }
 
 
 @app.get("/api/settings")
@@ -167,9 +240,13 @@ def get_settings() -> dict[str, Any]:
     return config.load_settings()
 
 
+def _dump_model(model: BaseModel) -> dict[str, Any]:
+    return model.model_dump() if hasattr(model, "model_dump") else model.dict()
+
+
 @app.post("/api/settings")
 def update_settings(patch: SettingsPatch) -> dict[str, Any]:
-    data = {k: v for k, v in patch.model_dump().items() if v is not None}
+    data = {k: v for k, v in _dump_model(patch).items() if v is not None}
     try:
         return config.save_settings(data)
     except ValueError as exc:
@@ -200,7 +277,7 @@ def remove_auth() -> dict[str, bool]:
 @app.get("/api/search")
 def search(
     q: str = Query(..., min_length=1),
-    source: str = Query("ytm", pattern="^(ytm|soundcloud|spotify|apple_music|youtube|bandcamp)$"),
+    source: str = Query("ytm", pattern="^(all|ytm|soundcloud|spotify|apple_music|youtube|bandcamp)$"),
     filter: str = Query("songs", pattern="^(songs|videos|albums|playlists|artists)$"),
     limit: int = Query(25, ge=1, le=50),
 ) -> dict[str, Any]:
@@ -215,16 +292,42 @@ def search(
 @app.get("/api/artist")
 def get_artist(
     id: str = Query(..., min_length=1),
-    source: str = Query("ytm", pattern="^(ytm|sp|spotify|am|apple_music)$"),
+    source: str = Query("ytm", pattern="^(ytm|sp|spotify|am|apple_music|bc|bandcamp|sc|soundcloud)$"),
 ) -> dict[str, Any]:
     try:
         if source in {"sp", "spotify"}:
             return sources_service.get_spotify_artist(id)
         if source in {"am", "apple_music"}:
             return apple_music_service.get_apple_music_artist(id)
+        if source in {"bc", "bandcamp"}:
+            return sources_service.get_bandcamp_artist(id)
+        if source in {"sc", "soundcloud"}:
+            return sources_service.get_soundcloud_artist(id)
         return ytm_service.get_ytm_artist(id)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"Failed to load artist: {exc}") from exc
+
+
+@app.get("/api/artist/resolve")
+def resolve_artist(
+    artist: str = Query(""),
+    source_kind: str = Query(""),
+    source_url: str = Query(""),
+    video_id: str = Query(""),
+    artist_id: str = Query(""),
+) -> dict[str, str]:
+    try:
+        return info_dataset_service.resolve_artist_profile(
+            artist=artist,
+            source_kind=source_kind,
+            source_url=source_url,
+            video_id=video_id,
+            artist_id=artist_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Failed to resolve artist: {exc}") from exc
 
 
 @app.get("/api/apple/auth/status")
@@ -317,6 +420,8 @@ async def _proxy_stream_response(
     source_kind: str = "",
     match_query: str = "",
     duration_sec: float = 0.0,
+    quality: str = "",
+    fmt: str = "",
 ) -> Response:
     local = db.find_local_by_video_id(video_id) if video_id else None
     if local is None and source_url:
@@ -338,6 +443,8 @@ async def _proxy_stream_response(
                 match_query=match_query,
                 duration_sec=duration_sec,
                 force_refresh=force_refresh,
+                quality=quality,
+                pref_format=fmt,
             )
         except Exception as exc:
             last_err = exc
@@ -345,21 +452,30 @@ async def _proxy_stream_response(
 
         if stream_info.get("kind") == "file":
             return FileResponse(Path(stream_info["path"]), media_type=stream_info["mime_type"])
+        if stream_info.get("kind") == "hls":
+            raise HTTPException(
+                status_code=415,
+                detail="HLS stream requires native ExoPlayer / /api/play_descriptor playback.",
+            )
 
         req_headers = dict(stream_info["http_headers"])
         if range_hdr:
             req_headers["Range"] = range_hdr
 
-        client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=120.0), follow_redirects=True)
+        client = httpx.AsyncClient(timeout=httpx.Timeout(5.0, read=120.0), follow_redirects=True)
         try:
             req = client.build_request(request.method, stream_info["url"], headers=req_headers)
             resp = await client.send(req, stream=True)
             if resp.status_code in (401, 403) and not force_refresh:
+                ytm_service.mark_stream_host_dead(stream_info["url"])
                 await resp.aclose()
                 await client.aclose()
                 continue
 
-            out_headers: dict[str, str] = {"Accept-Ranges": "bytes"}
+            out_headers: dict[str, str] = {
+                "Accept-Ranges": "bytes",
+                "Access-Control-Allow-Origin": "*",
+            }
             for h in ("content-length", "content-range"):
                 if h in resp.headers:
                     out_headers[h.title()] = resp.headers[h]
@@ -386,10 +502,12 @@ async def _proxy_stream_response(
                 media_type=content_type,
             )
         except Exception as exc:
+            ytm_service.mark_stream_host_dead(stream_info["url"])
             await client.aclose()
             last_err = exc
 
-    raise HTTPException(status_code=502, detail=f"Stream error: {last_err}")
+    err_msg = f"{type(last_err).__name__}: {last_err}" if last_err else "Unknown failure"
+    raise HTTPException(status_code=502, detail=f"Stream error: {err_msg}")
 
 
 @app.api_route("/api/stream/{video_id}", methods=["GET", "HEAD"])
@@ -405,6 +523,8 @@ async def stream_any_track(
     source_kind: str = Query(""),
     match_query: str = Query(""),
     duration_sec: float = Query(0.0),
+    quality: str = Query(""),
+    fmt: str = Query(""),
 ) -> Response:
     return await _proxy_stream_response(
         request,
@@ -413,7 +533,38 @@ async def stream_any_track(
         source_kind=source_kind,
         match_query=match_query,
         duration_sec=duration_sec,
+        quality=quality,
+        fmt=fmt,
     )
+
+
+@app.get("/api/play_descriptor")
+def play_descriptor(
+    request: Request,
+    track_id: str = Query(""),
+    video_id: str = Query(""),
+    source_url: str = Query(""),
+    source_kind: str = Query(""),
+    match_query: str = Query(""),
+    duration_sec: float = Query(0.0),
+    quality: str = Query(""),
+    fmt: str = Query(""),
+) -> dict[str, Any]:
+    base_url = str(request.base_url).rstrip("/")
+    try:
+        return ytm_service.get_play_descriptor(
+            track_id=track_id,
+            video_id=video_id,
+            source_url=source_url,
+            source_kind=source_kind,
+            match_query=match_query,
+            duration_sec=duration_sec,
+            quality=quality,
+            pref_format=fmt,
+            base_url=base_url,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Stream resolve failed: {exc}") from exc
 
 
 @app.get("/api/local/tracks")
@@ -547,7 +698,7 @@ def _sync_playlist_batch(playlist_name: str, raw_tracks: list[dict[str, Any]], s
             "video_id": "",
             "source_url": "",
             "title": f"{playlist_name}.m3u8",
-            "artist": "VLC Playlist",
+            "artist": "M3U8 Playlist",
             "status": "queued" if pending_futs else "tagging",
             "progress": 10.0 if pending_futs else 80.0,
             "message": f"Waiting for {len(pending_futs)} tracks..." if pending_futs else "Writing .m3u8 playlist...",
@@ -572,7 +723,7 @@ def _sync_playlist_batch(playlist_name: str, raw_tracks: list[dict[str, Any]], s
                     "video_id": "",
                     "source_url": "",
                     "title": f"{playlist_name}.m3u8",
-                    "artist": "VLC Playlist",
+                    "artist": "M3U8 Playlist",
                     "status": "done",
                     "progress": 100.0,
                     "message": f"Saved {m3u_path.name} ({sum(1 for t in resolved_tracks if t.get('local_path'))}/{total} tracks)",
@@ -586,7 +737,7 @@ def _sync_playlist_batch(playlist_name: str, raw_tracks: list[dict[str, Any]], s
                     "video_id": "",
                     "source_url": "",
                     "title": f"{playlist_name}.m3u8",
-                    "artist": "VLC Playlist",
+                    "artist": "M3U8 Playlist",
                     "status": "error",
                     "progress": 0.0,
                     "message": str(exc),
@@ -611,7 +762,7 @@ def download_track(req: DownloadTrackRequest) -> dict[str, Any]:
 def download_playlist(req: DownloadPlaylistRequest) -> dict[str, Any]:
     return _sync_playlist_batch(
         req.playlist_name,
-        [t.model_dump() for t in req.tracks],
+        [_dump_model(t) for t in req.tracks],
         skip_existing=True,
     )
 
@@ -693,6 +844,8 @@ def get_lyrics(
     duration_sec: float = Query(0.0),
     track_id: str | None = Query(None),
     video_id: str | None = Query(None),
+    source_url: str = Query(""),
+    source_kind: str = Query(""),
     force_refresh: bool = Query(False),
 ) -> dict[str, Any]:
     local_path: str | None = None
@@ -715,6 +868,8 @@ def get_lyrics(
         local_path=local_path,
         ytm_client=ytm_service.get_ytm_client(),
         force_refresh=force_refresh,
+        source_url=source_url,
+        source_kind=source_kind,
     )
 
 
@@ -829,16 +984,22 @@ def cut_local_audio(req: AudioCutRequest) -> dict[str, Any]:
 
 @app.get("/api/transcribe/status")
 def transcribe_status() -> dict[str, Any]:
+    if transcribe_service is None:
+        return {"available": False, "detail": "Transcription disabled on mobile build."}
     return transcribe_service.get_transcribe_status()
 
 
 @app.get("/api/transcribe/vram")
 def transcribe_vram_status() -> dict[str, Any]:
+    if transcribe_service is None:
+        return {"supported": False}
     return transcribe_service.get_vram_info()
 
 
 @app.post("/api/transcribe/vram")
 def transcribe_vram_allocate(req: TranscribeVramRequest) -> dict[str, Any]:
+    if transcribe_service is None:
+        raise HTTPException(status_code=503, detail="Transcription unavailable on mobile.")
     try:
         return transcribe_service.allocate_vram_gb(req.gb)
     except PermissionError as exc:
@@ -854,6 +1015,8 @@ def transcribe_hf_search(
     sort: str = Query("downloads"),
     limit: int = Query(18, ge=1, le=40),
 ) -> dict[str, Any]:
+    if transcribe_service is None:
+        raise HTTPException(status_code=503, detail="Transcription unavailable on mobile.")
     try:
         return {"items": transcribe_service.search_hf_models(query=q, engine=engine, sort_by=sort, limit=limit)}
     except Exception as exc:
@@ -862,16 +1025,22 @@ def transcribe_hf_search(
 
 @app.get("/api/transcribe/download_status")
 def transcribe_download_status() -> dict[str, Any]:
+    if transcribe_service is None:
+        return {"status": "idle"}
     return transcribe_service.get_download_status()
 
 
 @app.post("/api/transcribe/download_cancel")
 def transcribe_download_cancel() -> dict[str, Any]:
+    if transcribe_service is None:
+        return {"status": "idle"}
     return transcribe_service.cancel_model_download()
 
 
 @app.post("/api/transcribe/download_model")
 def transcribe_download_model(req: TranscribeModelDownloadRequest) -> dict[str, Any]:
+    if transcribe_service is None:
+        raise HTTPException(status_code=503, detail="Transcription unavailable on mobile.")
     repo_id = req.repo_id.strip()
     filename = req.filename.strip()
     engine = req.engine.strip() or "whisper_cpp"
@@ -893,6 +1062,8 @@ def transcribe_download_model(req: TranscribeModelDownloadRequest) -> dict[str, 
 
 @app.post("/api/transcribe")
 def transcribe_track(req: TranscribeRequest) -> dict[str, Any]:
+    if transcribe_service is None:
+        raise HTTPException(status_code=503, detail="Transcription unavailable on mobile.")
     try:
         return transcribe_service.transcribe_audio(
             track_id=req.track_id,
@@ -911,6 +1082,224 @@ def transcribe_track(req: TranscribeRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+@app.get("/api/favorites")
+def list_favorites(source_kind: str = Query("")) -> dict[str, Any]:
+    return {"favorites": db.list_favorites(source_kind)}
+
+
+@app.get("/api/favorites/check")
+def check_favorite(source_kind: str = Query(""), url: str = Query(...)) -> dict[str, Any]:
+    fav = db.is_favorite(source_kind=source_kind, url_or_id=url)
+    return {"favorited": fav is not None, "favorite": fav}
+
+
+@app.post("/api/favorites")
+def add_favorite(req: FavoriteRequest) -> dict[str, Any]:
+    try:
+        fav = db.upsert_favorite(
+            {
+                "id": req.id,
+                "source_kind": req.source_kind,
+                "kind": req.kind,
+                "name": req.name,
+                "url": req.url,
+                "subtitle": req.subtitle,
+                "thumbnail_url": req.thumbnail_url,
+                "note": req.note,
+            }
+        )
+        return {"favorited": True, "favorite": fav}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.delete("/api/favorites")
+def remove_favorite(id: str = Query(""), source_kind: str = Query(""), url: str = Query("")) -> dict[str, Any]:
+    ok = db.delete_favorite(fav_id=id, source_kind=source_kind, url_or_id=url)
+    return {"deleted": ok, "favorited": False}
+
+
+@app.get("/api/discover")
+def discover_hub(
+    video_id: str = Query(""),
+    source_url: str = Query(""),
+    source_kind: str = Query(""),
+    artist: str = Query(""),
+    title: str = Query(""),
+    album: str = Query(""),
+    track_id: str = Query(""),
+) -> dict[str, Any]:
+    local_path = ""
+    if track_id:
+        trk = db.get_track(track_id)
+        if trk and trk.get("local_path"):
+            local_path = trk["local_path"]
+    try:
+        return discover_service.fetch_discover_hub(
+            video_id=video_id,
+            source_url=source_url,
+            source_kind=source_kind,
+            artist=artist,
+            title=title,
+            album=album,
+            local_path=local_path,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Discover failed: {exc}") from exc
+
+
+@app.get("/api/discover/web")
+def discover_web(
+    q: str = Query(""),
+    artist: str = Query(""),
+    title: str = Query(""),
+    album: str = Query(""),
+    preset: str = Query("custom"),
+) -> dict[str, Any]:
+    try:
+        return discover_service.web_search_explore(
+            query=q,
+            artist=artist,
+            title=title,
+            album=album,
+            preset=preset,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Web search failed: {exc}") from exc
+
+
+@app.post("/api/radio/next")
+def radio_next(req: RadioRequest) -> dict[str, Any]:
+    try:
+        tracks = discover_service.generate_radio_tracks(
+            mode=req.mode,
+            seed_track=req.seed_track,
+            exclude_ids=req.exclude_ids,
+            count=max(1, min(req.count, 25)),
+        )
+        return {"tracks": tracks, "mode": req.mode}
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Radio generation failed: {exc}") from exc
+
+
+@app.get("/api/waveform")
+def track_waveform(
+    track_id: str = Query(""),
+    video_id: str = Query(""),
+    source_url: str = Query(""),
+    source_kind: str = Query(""),
+    match_query: str = Query(""),
+    duration_sec: float = Query(0.0),
+    bars: int = Query(160, ge=40, le=320),
+) -> dict[str, Any]:
+    return split_service.compute_waveform(
+        track_id=track_id,
+        video_id=video_id,
+        source_url=source_url,
+        source_kind=source_kind,
+        match_query=match_query,
+        duration_sec=duration_sec,
+        bars=bars,
+    )
+
+
+@app.get("/api/timings")
+def track_timings(
+    track_id: str = Query(""),
+    video_id: str = Query(""),
+    source_url: str = Query(""),
+    source_kind: str = Query(""),
+    description: str = Query(""),
+    duration_sec: float = Query(0.0),
+) -> dict[str, Any]:
+    local_path = ""
+    if track_id:
+        trk = db.get_track(track_id)
+        if trk and trk.get("local_path"):
+            local_path = trk["local_path"]
+    if not local_path and video_id:
+        loc = db.find_local_by_video_id(video_id)
+        if loc:
+            local_path = loc["local_path"]
+    return split_service.extract_timings(
+        video_id=video_id,
+        source_url=source_url,
+        source_kind=source_kind,
+        local_path=local_path,
+        description=description,
+        duration_sec=duration_sec,
+    )
+
+
+@app.post("/api/download/split")
+def download_split(req: SplitDownloadRequest) -> dict[str, Any]:
+    job_id = ytm_service.create_job_id()
+    db.upsert_job(
+        {
+            "job_id": job_id,
+            "video_id": req.video_id,
+            "source_url": req.source_url,
+            "title": f"Split: {req.album or req.title}",
+            "artist": req.artist,
+            "status": "queued",
+            "progress": 0.0,
+            "message": "Queued split export",
+            "created_at": time.time(),
+        }
+    )
+    with _POOL_LOCK:
+        _DOWNLOAD_POOL.submit(
+            split_service.split_download_job,
+            job_id,
+            req.video_id,
+            req.source_url,
+            req.source_kind,
+            req.match_query,
+            req.title,
+            req.artist,
+            req.album,
+            req.thumbnail_url,
+            req.tracklist_text,
+            req.snap,
+            req.split_artist,
+            req.id,
+        )
+    return {"job_id": job_id, "status": "queued"}
+
+
+@app.get("/api/eq/autoeq/search")
+def autoeq_search(q: str = Query(""), limit: int = Query(30, ge=1, le=100)) -> dict[str, Any]:
+    return eq_service.search_autoeq_profiles(query=q, limit=limit)
+
+
+@app.post("/api/eq/autoeq/fetch")
+def autoeq_fetch(req: AutoEqFetchRequest) -> dict[str, Any]:
+    try:
+        return eq_service.fetch_autoeq_preset(name=req.name, rel=req.rel)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/eq/import")
+def import_eq_preset(req: EqImportRequest) -> dict[str, Any]:
+    try:
+        return eq_service.parse_preset_text(req.content, filename=req.filename)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.post("/api/eq/upload")
+async def upload_eq_preset(file: UploadFile = File(...)) -> dict[str, Any]:
+    raw_bytes = await file.read()
+    text = raw_bytes.decode("utf-8", errors="replace")
+    try:
+        return eq_service.parse_preset_text(text, filename=file.filename or "")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.get("/")

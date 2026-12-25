@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -27,8 +29,150 @@ _YTM_AUTH_MTIME: float | None = None
 
 _STREAM_CACHE: dict[str, dict[str, Any]] = {}
 _MATCH_CACHE: dict[str, dict[str, str]] = {}
+_DEAD_HOSTS: dict[str, float] = {}
 _STREAM_LOCK = threading.Lock()
 _STREAM_TTL_SEC = 7200.0
+_DEAD_HOST_TTL_SEC = 180.0
+
+
+def _detect_js_runtimes() -> dict[str, dict[str, str]]:
+    """Locate local JS runtimes (deno/node) even under minimal GUI app PATH."""
+    runtimes: dict[str, dict[str, str]] = {}
+    candidates = {
+        "deno": [
+            shutil.which("deno"),
+            "/opt/homebrew/bin/deno",
+            "/usr/local/bin/deno",
+            str(Path.home() / ".deno" / "bin" / "deno"),
+        ],
+        "node": [
+            shutil.which("node"),
+            "/opt/homebrew/bin/node",
+            "/usr/local/bin/node",
+        ],
+    }
+    for name, paths in candidates.items():
+        for p in paths:
+            if p and Path(p).is_file():
+                runtimes[name] = {"path": p}
+                break
+    return runtimes
+
+
+def _detect_ffmpeg() -> str | None:
+    """Locate ffmpeg binary for both shell and macOS .app environments."""
+    for p in (shutil.which("ffmpeg"), "/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg", "/usr/bin/ffmpeg"):
+        if p and Path(p).is_file():
+            return p
+    return None
+
+
+def ytdlp_opts(extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Build baseline yt-dlp options with EJS solver, resilient player clients, and binary paths."""
+    runtimes = _detect_js_runtimes()
+    clients = (
+        ["visionos", "web_safari", "tv_simply", "tv", "web"]
+        if runtimes
+        else ["visionos", "android_vr", "android", "web_safari", "tv_simply", "tv", "web"]
+    )
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "remote_components": ["ejs:github"],
+        # Prefer clients (`visionos`, `tv_simply`, and `android_vr`/`android` when no JS runtime exists).
+        "extractor_args": {
+            "youtube": {
+                "player_client": clients,
+            }
+        },
+    }
+    if runtimes:
+        opts["js_runtimes"] = runtimes
+    ff = _detect_ffmpeg()
+    if ff:
+        opts["ffmpeg_location"] = ff
+    if extra:
+        opts.update(extra)
+    return opts
+
+
+def mark_stream_host_dead(url: str) -> None:
+    """Temporarily blacklist a broken/blackholed Googlevideo CDN host and evict stale cache."""
+    host = urllib.parse.urlparse(url).netloc
+    if "googlevideo.com" not in host or host == "manifest.googlevideo.com":
+        return
+    with _STREAM_LOCK:
+        _DEAD_HOSTS[host] = time.time() + _DEAD_HOST_TTL_SEC
+        stale = [k for k, v in _STREAM_CACHE.items() if urllib.parse.urlparse(v.get("url", "")).netloc == host]
+        for k in stale:
+            _STREAM_CACHE.pop(k, None)
+
+
+def _is_host_dead(host: str) -> bool:
+    now = time.time()
+    with _STREAM_LOCK:
+        exp = _DEAD_HOSTS.get(host, 0.0)
+        if exp <= now:
+            _DEAD_HOSTS.pop(host, None)
+            return False
+        return True
+
+
+def _googlevideo_candidate_urls(url: str) -> list[str]:
+    """Return ordered URLs starting with primary and falling back across YouTube `mn` CDN nodes."""
+    p = urllib.parse.urlparse(url)
+    if "googlevideo.com" not in p.netloc or p.netloc == "manifest.googlevideo.com":
+        return [url]
+
+    qs = urllib.parse.parse_qs(p.query)
+    mn_raw = (qs.get("mn") or [""])[0]
+    nodes = [n.strip() for n in mn_raw.split(",") if n.strip()]
+    mvi = (qs.get("mvi") or ["1"])[0].strip() or "1"
+    cur_prefix = p.netloc.split("---", 1)[0] if "---" in p.netloc else f"rr{mvi}"
+    fallback_host = (qs.get("fallback_host") or [""])[0].strip()
+
+    raw_cands: list[str] = [url]
+    for idx, node in enumerate(nodes):
+        prefixes = [cur_prefix] if idx == 0 else [f"rr{mvi}", cur_prefix, "rr1", "rr2", "rr3"]
+        for pref in prefixes:
+            host = f"{pref}---{node}.googlevideo.com"
+            cand = urllib.parse.urlunparse(p._replace(netloc=host))
+            if cand not in raw_cands:
+                raw_cands.append(cand)
+    if fallback_host:
+        cand = urllib.parse.urlunparse(p._replace(netloc=fallback_host))
+        if cand not in raw_cands:
+            raw_cands.append(cand)
+
+    live_cands = [u for u in raw_cands if not _is_host_dead(urllib.parse.urlparse(u).netloc)]
+    return live_cands or raw_cands
+
+
+def pick_reachable_url(url: str, headers: dict[str, str] | None = None, connect_timeout: float = 3.5) -> str:
+    """Verify Googlevideo CDN reachability cleanly and fail over to `mn` backup nodes on timeout/403."""
+    p = urllib.parse.urlparse(url)
+    if "googlevideo.com" not in p.netloc or p.netloc == "manifest.googlevideo.com":
+        return url
+
+    cands = _googlevideo_candidate_urls(url)
+    probe_hdrs = {**(headers or {}), "Range": "bytes=0-1023"}
+    last_err: Exception | None = None
+    with httpx.Client(timeout=httpx.Timeout(connect_timeout, read=6.0), follow_redirects=True) as client:
+        for cand in cands:
+            host = urllib.parse.urlparse(cand).netloc
+            try:
+                r = client.get(cand, headers=probe_hdrs)
+                if r.status_code in (200, 206):
+                    return cand
+                if r.status_code >= 500:
+                    mark_stream_host_dead(cand)
+                last_err = RuntimeError(f"HTTP {r.status_code} from {host}")
+            except (httpx.ConnectTimeout, httpx.ConnectError) as exc:
+                mark_stream_host_dead(cand)
+                last_err = exc
+            except Exception as exc:
+                last_err = exc
+    raise RuntimeError(f"No reachable YouTube CDN node for stream ({type(last_err).__name__}: {last_err})")
 
 
 def _sanitize_fs(name: str) -> str:
@@ -183,30 +327,42 @@ def get_ytm_artist(channel_id: str) -> dict[str, Any]:
     thumb = _best_thumb(art.get("thumbnails"))
     songs_raw = (art.get("songs") or {}).get("results") or []
     top_songs = [_normalize_ytm_track(s) for s in songs_raw]
-    albums = [
-        {
-            "id": a.get("browseId") or "",
-            "source_kind": "ytm",
-            "title": a.get("title") or "Album",
-            "year": str(a.get("year") or ""),
-            "type": "Album",
-            "thumbnail_url": _best_thumb(a.get("thumbnails")) or thumb,
-        }
-        for a in ((art.get("albums") or {}).get("results") or [])
-        if a.get("browseId")
-    ]
-    singles = [
-        {
-            "id": s.get("browseId") or "",
-            "source_kind": "ytm",
-            "title": s.get("title") or "Single",
-            "year": str(s.get("year") or ""),
-            "type": s.get("type") or "Single",
-            "thumbnail_url": _best_thumb(s.get("thumbnails")) or thumb,
-        }
-        for s in ((art.get("singles") or {}).get("results") or [])
-        if s.get("browseId")
-    ]
+    albums = []
+    for a in (art.get("albums") or {}).get("results") or []:
+        if not a.get("browseId"):
+            continue
+        t_str = a.get("title") or "Album"
+        yr = sources_service.extract_year(a.get("year") or t_str)
+        disp_type, cat = sources_service.classify_release(t_str, "Album")
+        albums.append(
+            {
+                "id": a.get("browseId") or "",
+                "source_kind": "ytm",
+                "title": t_str,
+                "year": yr,
+                "type": disp_type,
+                "category": cat,
+                "thumbnail_url": _best_thumb(a.get("thumbnails")) or thumb,
+            }
+        )
+    singles = []
+    for s in (art.get("singles") or {}).get("results") or []:
+        if not s.get("browseId"):
+            continue
+        t_str = s.get("title") or "Single"
+        yr = sources_service.extract_year(s.get("year") or t_str)
+        disp_type, cat = sources_service.classify_release(t_str, s.get("type") or "Single")
+        singles.append(
+            {
+                "id": s.get("browseId") or "",
+                "source_kind": "ytm",
+                "title": t_str,
+                "year": yr,
+                "type": disp_type,
+                "category": cat,
+                "thumbnail_url": _best_thumb(s.get("thumbnails")) or thumb,
+            }
+        )
     return {
         "id": channel_id,
         "source_kind": "ytm",
@@ -239,6 +395,41 @@ def search_multi(query: str, source: str = "ytm", filter_type: str = "songs", li
         loaded = load_any_url_or_id(q)
         return {"mode": "url_result", "loaded": loaded}
 
+    if source == "all":
+        per_src = max(4, min(limit, 10))
+        tasks: dict[str, Any] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:
+            tasks["ytm"] = pool.submit(search_ytm, q, filter_type, per_src)
+            tasks["apple_music"] = pool.submit(apple_music_service.search_apple_music, q, filter_type, per_src)
+            tasks["spotify"] = pool.submit(sources_service.search_spotify, q, filter_type, per_src)
+            tasks["bandcamp"] = pool.submit(sources_service.search_bandcamp, q, filter_type, per_src)
+            if filter_type in {"songs", "videos"}:
+                tasks["soundcloud"] = pool.submit(sources_service.search_ytdlp, q, "soundcloud", per_src)
+
+        merged: list[dict[str, Any]] = []
+        buckets: list[list[dict[str, Any]]] = []
+        for fn in tasks.values():
+            try:
+                rows = fn.result(timeout=12) or []
+                if rows:
+                    buckets.append(rows)
+            except Exception:
+                continue
+        # Interleave across platforms so every source surfaces visibly near top
+        max_len = max((len(b) for b in buckets), default=0)
+        q_tokens = {w for w in re.findall(r"[a-z0-9]+", q.lower()) if len(w) >= 2}
+        for idx in range(max_len):
+            for b in buckets:
+                if idx < len(b):
+                    merged.append(b[idx])
+        if filter_type == "albums" and q_tokens:
+            def _alb_rank(item: dict[str, Any]) -> tuple[int, int]:
+                hay = f"{item.get('author', '')} {item.get('title', '')}".lower()
+                exact_author = 1 if q.lower() in str(item.get("author") or "").lower() else 0
+                hits = sum(1 for tok in q_tokens if tok in hay)
+                return (exact_author, hits)
+            merged.sort(key=_alb_rank, reverse=True)
+        return {"mode": "list", "items": merged[: max(limit, 30)], "filter": filter_type, "source": "all"}
     if source == "ytm":
         return {"mode": "list", "items": search_ytm(q, filter_type=filter_type, limit=limit), "filter": filter_type, "source": "ytm"}
     if source == "spotify":
@@ -250,14 +441,8 @@ def search_multi(query: str, source: str = "ytm", filter_type: str = "songs", li
     if source == "youtube":
         return {"mode": "list", "items": sources_service.search_ytdlp(q, "youtube", limit=min(limit, 20)), "filter": "songs", "source": "youtube"}
     if source == "bandcamp":
-        if re.match(r"^[a-zA-Z0-9-]+$", q):
-            loaded = sources_service.load_ytdlp_url(f"https://{q}.bandcamp.com/music", "bc")
-            return {"mode": "url_result", "loaded": loaded}
-        raise ValueError(
-            "Bandcamp global search is protected by an anti-bot challenge. "
-            "Paste any Bandcamp artist/album/track URL (e.g. https://c418.bandcamp.com/album/minecraft-volume-alpha) "
-            "or a single artist handle like 'c418'."
-        )
+        items = sources_service.search_bandcamp(q, filter_type=filter_type, limit=min(limit, 20))
+        return {"mode": "list", "items": items, "filter": filter_type, "source": "bandcamp"}
     raise ValueError(f"Unsupported search source: {source}")
 
 
@@ -412,31 +597,32 @@ def get_ytm_library() -> dict[str, Any]:
     }
 
 
-def resolve_spotify_match(match_query: str, duration_sec: float = 0.0) -> dict[str, str]:
-    """Resolve a Spotify track query to the closest playable YTM/SoundCloud target."""
-    cache_key = f"{match_query}|{round(duration_sec)}"
+def resolve_spotify_match(match_query: str, duration_sec: float = 0.0, skip_ytm: bool = False) -> dict[str, str]:
+    """Resolve a Spotify/Apple track query to the closest playable YTM/SoundCloud target."""
+    cache_key = f"{match_query}|{round(duration_sec)}|{'sc' if skip_ytm else 'all'}"
     with _STREAM_LOCK:
         if cache_key in _MATCH_CACHE:
             return _MATCH_CACHE[cache_key]
 
-    try:
-        candidates = search_ytm(match_query, filter_type="songs", limit=5)
-        if not candidates:
-            candidates = search_ytm(match_query, filter_type="videos", limit=5)
-        if candidates:
-            if duration_sec > 0:
-                best = min(
-                    candidates,
-                    key=lambda c: abs((c.get("duration_sec") or duration_sec) - duration_sec),
-                )
-            else:
-                best = candidates[0]
-            resolved = {"video_id": best["video_id"], "source_url": best["source_url"]}
-            with _STREAM_LOCK:
-                _MATCH_CACHE[cache_key] = resolved
-            return resolved
-    except Exception:
-        pass
+    if not skip_ytm:
+        try:
+            candidates = search_ytm(match_query, filter_type="songs", limit=5)
+            if not candidates:
+                candidates = search_ytm(match_query, filter_type="videos", limit=5)
+            if candidates:
+                if duration_sec > 0:
+                    best = min(
+                        candidates,
+                        key=lambda c: abs((c.get("duration_sec") or duration_sec) - duration_sec),
+                    )
+                else:
+                    best = candidates[0]
+                resolved = {"video_id": best["video_id"], "source_url": best["source_url"]}
+                with _STREAM_LOCK:
+                    _MATCH_CACHE[cache_key] = resolved
+                return resolved
+        except Exception:
+            pass
 
     sc_items = sources_service.search_ytdlp(match_query, "soundcloud", limit=3)
     if sc_items:
@@ -458,7 +644,7 @@ def _remux_hls_to_cache(cache_key: str, stream_url: str, headers: dict[str, str]
         return dst
 
     tmp = dst.with_suffix(f".tmp.{ext}")
-    cmd = ["ffmpeg", "-y", "-v", "error"]
+    cmd = [_detect_ffmpeg() or "ffmpeg", "-y", "-v", "error"]
     if headers.get("User-Agent"):
         cmd.extend(["-user_agent", headers["User-Agent"]])
     cmd.extend(["-i", stream_url, "-vn"])
@@ -476,6 +662,247 @@ def _remux_hls_to_cache(cache_key: str, stream_url: str, headers: dict[str, str]
     return dst
 
 
+def _quality_to_bitrate(quality: str) -> str:
+    q = (quality or "").strip().lower()
+    return {
+        "low": "64k",
+        "medium": "128k",
+        "high": "256k",
+        "auto": "256k",
+    }.get(q, q if q.endswith("k") else "256k")
+
+
+def _quality_score(abr: float, quality: str) -> float:
+    q = (quality or "auto").strip().lower()
+    if q == "low":
+        if abr <= 0:
+            return 50.0
+        return (1000.0 - abr) if abr <= 96.0 else -abr
+    if q in {"medium", "128k"}:
+        if abr <= 0:
+            return 50.0
+        return 1000.0 - abs(abr - 128.0) - (120.0 if abr > 180.0 else 0.0)
+    if q == "192k":
+        if abr <= 0:
+            return 50.0
+        return 1000.0 - abs(abr - 192.0)
+    return abr
+
+
+def _format_matches(f: dict[str, Any], pref_format: str) -> int:
+    pf = (pref_format or "auto").strip().lower()
+    ext = (f.get("ext") or "").lower()
+    acodec = (f.get("acodec") or "").lower()
+    if pf == "auto":
+        return 1 if ext in {"m4a", "mp4"} else 0
+    if pf == "m4a":
+        return 2 if (ext == "m4a" or "mp4a" in acodec or "aac" in acodec) else 0
+    if pf == "opus":
+        return 2 if ("opus" in ext or "opus" in acodec or ext == "webm") else 0
+    if pf == "mp3":
+        return 2 if (ext == "mp3" or "mp3" in acodec) else 0
+    return 0
+
+
+def _sorted_audio_formats(
+    info: dict[str, Any],
+    prefer_m4a: bool = True,
+    quality: str = "auto",
+    pref_format: str = "auto",
+) -> list[dict[str, Any]]:
+    """Rank extracted non-HLS HTTP audio formats by audio-only, format preference, bitrate tier, and client."""
+    eff_fmt = pref_format if (pref_format and pref_format != "auto") else ("m4a" if prefer_m4a else "auto")
+    candidates: list[dict[str, Any]] = []
+    for f in info.get("formats") or []:
+        url = f.get("url") or ""
+        proto = (f.get("protocol") or "").lower()
+        acodec = (f.get("acodec") or "").lower()
+        if not url or not proto.startswith("http") or "m3u8" in proto:
+            continue
+        if acodec in {"", "none"}:
+            continue
+        candidates.append(f)
+
+    def _score(f: dict[str, Any]) -> tuple[int, int, float, int]:
+        is_audio_only = 1 if (f.get("vcodec") in {None, "none"}) else 0
+        fmt_hit = _format_matches(f, eff_fmt)
+        abr = float(f.get("abr") or f.get("tbr") or 0.0)
+        q_score = _quality_score(abr, quality)
+        has_vision = 1 if "c=VISIONOS" in (f.get("url") or "") else 0
+        return (is_audio_only, fmt_hit, q_score, has_vision)
+
+    candidates.sort(key=_score, reverse=True)
+    return candidates
+
+
+def _sorted_hls_formats(
+    info: dict[str, Any],
+    quality: str = "auto",
+    pref_format: str = "auto",
+) -> list[dict[str, Any]]:
+    candidates: list[dict[str, Any]] = []
+    for f in info.get("formats") or []:
+        url = f.get("url") or ""
+        proto = (f.get("protocol") or "").lower()
+        acodec = (f.get("acodec") or "").lower()
+        if not url or "m3u8" not in proto:
+            continue
+        if acodec in {"", "none"}:
+            continue
+        candidates.append(f)
+
+    def _score(f: dict[str, Any]) -> tuple[int, int, float]:
+        is_audio_only = 1 if (f.get("vcodec") in {None, "none"}) else 0
+        fmt_hit = _format_matches(f, pref_format)
+        abr = float(f.get("abr") or f.get("tbr") or 0.0)
+        return (is_audio_only, fmt_hit, _quality_score(abr, quality))
+
+    candidates.sort(key=_score, reverse=True)
+    return candidates
+
+
+def _select_reachable_format(
+    info: dict[str, Any],
+    prefer_m4a: bool = True,
+    quality: str = "auto",
+    pref_format: str = "auto",
+) -> tuple[str, dict[str, Any], dict[str, str]] | None:
+    """Try ranked audio formats in quality/format order until one yields a reachable 200/206 stream."""
+    base_headers = info.get("http_headers") or {}
+    tried_urls: set[str] = set()
+    for f in _sorted_audio_formats(info, prefer_m4a=prefer_m4a, quality=quality, pref_format=pref_format)[:8]:
+        u = f["url"]
+        if u in tried_urls:
+            continue
+        tried_urls.add(u)
+        hdrs = f.get("http_headers") or base_headers
+        try:
+            reachable = pick_reachable_url(u, headers=hdrs)
+            return reachable, f, hdrs
+        except Exception:
+            continue
+    return None
+
+
+def _summarize_format_capabilities(info: dict[str, Any], source_url: str = "") -> tuple[list[dict[str, Any]], str]:
+    fmts = [f for f in (info.get("formats") or []) if (f.get("acodec") not in {None, "none"})]
+    seen: set[tuple[str, int]] = set()
+    summary: list[dict[str, Any]] = []
+    for f in fmts:
+        ext = (f.get("ext") or "").lower()
+        abr = int(round(float(f.get("abr") or f.get("tbr") or 0)))
+        if (ext, abr) in seen:
+            continue
+        seen.add((ext, abr))
+        summary.append({"ext": ext, "abr": abr})
+    note = ""
+    if "bandcamp.com" in (source_url or "").lower() or len(summary) <= 1:
+        note = "Single quality stream provided by source."
+    return summary, note
+
+
+def _extract_and_pick_stream(
+    target_url: str,
+    force_refresh: bool = False,
+    quality: str = "auto",
+    pref_format: str = "auto",
+) -> dict[str, Any]:
+    """Extract media formats via yt-dlp (with EJS) and select a reachable CDN URL respecting quality/format."""
+    now = time.time()
+    q_key = (quality or "auto").strip().lower()
+    f_key = (pref_format or "auto").strip().lower()
+    cache_key = f"{target_url}|{q_key}|{f_key}"
+    with _STREAM_LOCK:
+        cached = _STREAM_CACHE.get(cache_key)
+        if cached and not force_refresh and (now - cached["ts"]) < _STREAM_TTL_SEC:
+            return cached
+
+    with yt_dlp.YoutubeDL(ytdlp_opts()) as ydl:
+        info = ydl.extract_info(target_url, download=False)
+
+    mime_map = {
+        "m4a": "audio/mp4",
+        "mp4": "audio/mp4",
+        "webm": "audio/webm",
+        "opus": "audio/opus",
+        "ogg": "audio/ogg",
+        "mp3": "audio/mpeg",
+    }
+    avail_fmts, cap_note = _summarize_format_capabilities(info, target_url)
+
+    picked = _select_reachable_format(info, prefer_m4a=True, quality=q_key, pref_format=f_key)
+    if picked is not None:
+        reachable_url, fmt_obj, headers = picked
+        ext = (fmt_obj.get("ext") or "m4a").lower()
+        abr = float(fmt_obj.get("abr") or fmt_obj.get("tbr") or 0.0)
+        entry: dict[str, Any] = {
+            "kind": "proxy",
+            "url": reachable_url,
+            "http_headers": headers,
+            "mime_type": mime_map.get(ext, "audio/mp4"),
+            "ext": ext,
+            "abr": round(abr),
+            "available_formats": avail_fmts,
+            "capabilities_note": cap_note,
+            "ts": now,
+        }
+    else:
+        hls_ranked = _sorted_hls_formats(info, quality=q_key, pref_format=f_key)
+        chosen = hls_ranked[0] if hls_ranked else None
+        if chosen is None:
+            fmt_sel = "bestaudio[protocol^=http]/bestaudio/best"
+            with yt_dlp.YoutubeDL(ytdlp_opts({"format": fmt_sel})) as ydl:
+                chosen = ydl.extract_info(target_url, download=False)
+        proto = (chosen.get("protocol") or "https").lower()
+        ext = (chosen.get("ext") or "m4a").lower()
+        abr = float(chosen.get("abr") or chosen.get("tbr") or 0.0)
+        acodec = (chosen.get("acodec") or "").lower()
+        headers = chosen.get("http_headers") or info.get("http_headers") or {}
+        chosen_url = chosen["url"]
+        if "m3u8" in proto:
+            if _detect_ffmpeg() is not None and not os.environ.get("YTM_ANDROID"):
+                cache_path = _remux_hls_to_cache(f"{target_url}|{q_key}|{f_key}", chosen_url, headers, acodec)
+                entry = {
+                    "kind": "file",
+                    "path": str(cache_path),
+                    "mime_type": "audio/mp4" if cache_path.suffix == ".m4a" else "audio/mpeg",
+                    "ext": cache_path.suffix.lstrip("."),
+                    "abr": round(abr),
+                    "available_formats": avail_fmts,
+                    "capabilities_note": cap_note,
+                    "ts": now,
+                }
+            else:
+                entry = {
+                    "kind": "hls",
+                    "url": chosen_url,
+                    "http_headers": headers,
+                    "mime_type": "application/x-mpegURL",
+                    "ext": ext,
+                    "abr": round(abr),
+                    "available_formats": avail_fmts,
+                    "capabilities_note": cap_note,
+                    "ts": now,
+                }
+        else:
+            reachable_url = pick_reachable_url(chosen_url, headers=headers)
+            entry = {
+                "kind": "proxy",
+                "url": reachable_url,
+                "http_headers": headers,
+                "mime_type": mime_map.get(ext, "audio/mp4"),
+                "ext": ext,
+                "abr": round(abr),
+                "available_formats": avail_fmts,
+                "capabilities_note": cap_note,
+                "ts": now,
+            }
+
+    with _STREAM_LOCK:
+        _STREAM_CACHE[cache_key] = entry
+    return entry
+
+
 def resolve_stream_target(
     video_id: str = "",
     source_url: str = "",
@@ -483,8 +910,15 @@ def resolve_stream_target(
     match_query: str = "",
     duration_sec: float = 0.0,
     force_refresh: bool = False,
+    quality: str = "",
+    pref_format: str = "",
 ) -> dict[str, Any]:
-    """Resolve any playable track into an HTTP stream descriptor or cached local seekable file."""
+    """Resolve any playable track into an HTTP stream descriptor, native HLS descriptor, or cached file."""
+    settings = config.load_settings()
+    eff_q = (quality or settings.get("playback_quality") or "auto").strip().lower()
+    eff_fmt = (pref_format or settings.get("playback_format") or "auto").strip().lower()
+
+    orig_video_id = video_id
     if source_kind in {"sp", "am"} and not video_id and match_query:
         matched = resolve_spotify_match(match_query, duration_sec)
         video_id = matched["video_id"]
@@ -494,53 +928,102 @@ def resolve_stream_target(
     if not target_url:
         raise ValueError("Missing video_id or source_url for playback.")
 
-    now = time.time()
-    with _STREAM_LOCK:
-        cached = _STREAM_CACHE.get(target_url)
-        if cached and not force_refresh and (now - cached["ts"]) < _STREAM_TTL_SEC:
-            return cached
+    try:
+        return _extract_and_pick_stream(target_url, force_refresh=force_refresh, quality=eff_q, pref_format=eff_fmt)
+    except Exception:
+        if source_kind in {"sp", "am"} and not orig_video_id and match_query and "music.youtube.com" in target_url:
+            sc_match = resolve_spotify_match(match_query, duration_sec, skip_ytm=True)
+            if sc_match.get("source_url"):
+                return _extract_and_pick_stream(sc_match["source_url"], force_refresh=True, quality=eff_q, pref_format=eff_fmt)
+        raise
 
-    ydl_opts = {
-        "quiet": True,
-        "no_warnings": True,
-        "format": "bestaudio[protocol^=http][ext=m4a]/bestaudio[protocol^=http]/bestaudio/best",
+
+def get_play_descriptor(
+    track_id: str = "",
+    video_id: str = "",
+    source_url: str = "",
+    source_kind: str = "",
+    match_query: str = "",
+    duration_sec: float = 0.0,
+    quality: str = "",
+    pref_format: str = "",
+    base_url: str = "http://127.0.0.1:8765",
+) -> dict[str, Any]:
+    """Return an ExoPlayer/browser-ready playback descriptor including HLS & quality telemetry."""
+    local = db.get_track(track_id) if track_id else None
+    if local is None and video_id:
+        local = db.find_local_by_video_id(video_id)
+    if local is None and source_url:
+        local = db.find_local_by_source_url(source_url)
+    if local and local.get("local_path") and Path(local["local_path"]).is_file():
+        lp = Path(local["local_path"])
+        return {
+            "mode": "local",
+            "url": f"{base_url.rstrip('/')}/api/local/audio/{urllib.parse.quote(local['id'])}",
+            "file_path": str(lp),
+            "http_headers": {},
+            "mime_type": "audio/mp4" if lp.suffix.lower() == ".m4a" else "audio/*",
+            "ext": lp.suffix.lstrip(".").lower(),
+            "abr": 0,
+            "available_formats": [],
+            "capabilities_note": "Playing offline local file.",
+        }
+
+    st = resolve_stream_target(
+        video_id=video_id,
+        source_url=source_url,
+        source_kind=source_kind,
+        match_query=match_query,
+        duration_sec=duration_sec,
+        quality=quality,
+        pref_format=pref_format,
+    )
+    qs = urllib.parse.urlencode(
+        {
+            "video_id": video_id,
+            "source_url": source_url,
+            "source_kind": source_kind,
+            "match_query": match_query,
+            "duration_sec": str(duration_sec or 0),
+            "quality": quality or "",
+            "fmt": pref_format or "",
+        }
+    )
+    proxy_url = f"{base_url.rstrip('/')}/api/stream_track?{qs}"
+    if st.get("kind") == "hls":
+        return {
+            "mode": "hls",
+            "url": st["url"],
+            "proxy_url": proxy_url,
+            "http_headers": st.get("http_headers") or {},
+            "mime_type": "application/x-mpegURL",
+            "ext": st.get("ext") or "m4a",
+            "abr": st.get("abr") or 0,
+            "available_formats": st.get("available_formats") or [],
+            "capabilities_note": st.get("capabilities_note") or "",
+        }
+    if st.get("kind") == "file":
+        return {
+            "mode": "proxy",
+            "url": proxy_url,
+            "http_headers": {},
+            "mime_type": st.get("mime_type") or "audio/mp4",
+            "ext": st.get("ext") or "m4a",
+            "abr": st.get("abr") or 0,
+            "available_formats": st.get("available_formats") or [],
+            "capabilities_note": st.get("capabilities_note") or "",
+        }
+    return {
+        "mode": "proxy",
+        "url": proxy_url,
+        "direct_url": st["url"],
+        "http_headers": st.get("http_headers") or {},
+        "mime_type": st.get("mime_type") or "audio/mp4",
+        "ext": st.get("ext") or "m4a",
+        "abr": st.get("abr") or 0,
+        "available_formats": st.get("available_formats") or [],
+        "capabilities_note": st.get("capabilities_note") or "",
     }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(target_url, download=False)
-
-    proto = (info.get("protocol") or "https").lower()
-    ext = info.get("ext", "m4a")
-    acodec = (info.get("acodec") or "").lower()
-    headers = info.get("http_headers") or {}
-
-    if "m3u8" in proto:
-        cache_path = _remux_hls_to_cache(target_url, info["url"], headers, acodec)
-        entry = {
-            "kind": "file",
-            "path": str(cache_path),
-            "mime_type": "audio/mp4" if cache_path.suffix == ".m4a" else "audio/mpeg",
-            "ts": now,
-        }
-    else:
-        mime_map = {
-            "m4a": "audio/mp4",
-            "mp4": "audio/mp4",
-            "webm": "audio/webm",
-            "opus": "audio/opus",
-            "ogg": "audio/ogg",
-            "mp3": "audio/mpeg",
-        }
-        entry = {
-            "kind": "proxy",
-            "url": info["url"],
-            "http_headers": headers,
-            "mime_type": mime_map.get(ext, "audio/mp4"),
-            "ts": now,
-        }
-
-    with _STREAM_LOCK:
-        _STREAM_CACHE[target_url] = entry
-    return entry
 
 
 def resolve_stream(video_id: str, force_refresh: bool = False) -> dict[str, Any]:
@@ -550,39 +1033,46 @@ def resolve_stream(video_id: str, force_refresh: bool = False) -> dict[str, Any]
 
 def _transcode_or_remux(
     src_file: Path, dst_file: Path, fmt: str, quality: str, loudnorm: bool = False
-) -> None:
-    """Convert downloaded source audio to target VLC-compatible format with ffmpeg."""
+) -> Path:
+    """Convert downloaded source audio to target format with ffmpeg, or move directly when ffmpeg absent (Android)."""
     dst_file.parent.mkdir(parents=True, exist_ok=True)
     src_ext = src_file.suffix.lstrip(".").lower()
+    ffmpeg_bin = _detect_ffmpeg()
+    if ffmpeg_bin is None:
+        actual_dst = dst_file.with_suffix(src_file.suffix or f".{fmt}")
+        shutil.move(str(src_file), str(actual_dst))
+        return actual_dst
+
+    bitrate = _quality_to_bitrate(quality)
     af_args = ["-af", "loudnorm=I=-14:TP=-1.5:LRA=11"] if loudnorm else []
 
-    if fmt == "m4a":
-        if src_ext == "m4a" and not loudnorm:
+    if fmt in {"auto", "m4a"}:
+        if src_ext == "m4a" and not loudnorm and quality in {"auto", "high", "256k"}:
             shutil.move(str(src_file), str(dst_file))
-            return
+            return dst_file
         cmd = [
-            "ffmpeg", "-y", "-v", "error", "-i", str(src_file),
-            "-vn", *af_args, "-c:a", "aac", "-b:a", quality, "-movflags", "+faststart", str(dst_file),
+            ffmpeg_bin, "-y", "-v", "error", "-i", str(src_file),
+            "-vn", *af_args, "-c:a", "aac", "-b:a", bitrate, "-movflags", "+faststart", str(dst_file),
         ]
     elif fmt == "mp3":
-        if src_ext == "mp3" and not loudnorm:
+        if src_ext == "mp3" and not loudnorm and quality in {"auto", "high", "256k"}:
             shutil.move(str(src_file), str(dst_file))
-            return
+            return dst_file
         cmd = [
-            "ffmpeg", "-y", "-v", "error", "-i", str(src_file),
-            "-vn", *af_args, "-c:a", "libmp3lame", "-b:a", quality, "-id3v2_version", "3", str(dst_file),
+            ffmpeg_bin, "-y", "-v", "error", "-i", str(src_file),
+            "-vn", *af_args, "-c:a", "libmp3lame", "-b:a", bitrate, "-id3v2_version", "3", str(dst_file),
         ]
     elif fmt == "opus":
-        if src_ext == "opus" and not loudnorm:
+        if src_ext == "opus" and not loudnorm and quality in {"auto", "high", "256k"}:
             shutil.move(str(src_file), str(dst_file))
-            return
+            return dst_file
         cmd = [
-            "ffmpeg", "-y", "-v", "error", "-i", str(src_file),
-            "-vn", *af_args, "-c:a", "libopus", "-b:a", quality, str(dst_file),
+            ffmpeg_bin, "-y", "-v", "error", "-i", str(src_file),
+            "-vn", *af_args, "-c:a", "libopus", "-b:a", bitrate, str(dst_file),
         ]
     elif fmt == "flac":
         cmd = [
-            "ffmpeg", "-y", "-v", "error", "-i", str(src_file),
+            ffmpeg_bin, "-y", "-v", "error", "-i", str(src_file),
             "-vn", *af_args, "-c:a", "flac", str(dst_file),
         ]
     else:
@@ -591,6 +1081,7 @@ def _transcode_or_remux(
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
         raise RuntimeError(f"ffmpeg conversion failed: {res.stderr.strip()}")
+    return dst_file
 
 
 def _fetch_bytes(url: str) -> bytes | None:
@@ -604,6 +1095,126 @@ def _fetch_bytes(url: str) -> bytes | None:
     except Exception:
         return None
     return None
+
+
+def _download_with_range_chunks(
+    url: str,
+    headers: dict[str, str],
+    out_path: Path,
+    chunk_size: int = 1024 * 1024,
+) -> None:
+    """Download direct HTTP audio in 1 MB Range chunks to avoid YouTube un-ranged throttling and >1 MB 403s."""
+    offset = 0
+    total_size: int | None = None
+    with httpx.Client(timeout=httpx.Timeout(4.5, read=20.0), follow_redirects=True) as client:
+        with out_path.open("wb") as fh:
+            while True:
+                end = offset + chunk_size - 1
+                if total_size is not None:
+                    if offset >= total_size:
+                        break
+                    end = min(end, total_size - 1)
+                requested_len = end - offset + 1
+                hdrs = {**headers, "Range": f"bytes={offset}-{end}"}
+                r = client.get(url, headers=hdrs)
+                if r.status_code == 416 and offset > 0:
+                    break
+                r.raise_for_status()
+                if r.status_code == 200:
+                    fh.write(r.content)
+                    break
+                data = r.content
+                if not data:
+                    break
+                fh.write(data)
+                cr = r.headers.get("content-range", "")
+                if "/" in cr:
+                    tail = cr.rsplit("/", 1)[-1].strip()
+                    if tail.isdigit():
+                        total_size = int(tail)
+                offset += len(data)
+                if total_size is None and len(data) < requested_len:
+                    break
+
+
+def _try_download_direct_formats(
+    info: dict[str, Any],
+    out_dir: Path,
+    stem: str,
+    prefer_m4a: bool,
+    quality: str = "auto",
+    pref_format: str = "auto",
+) -> tuple[Path | None, Exception | None]:
+    base_headers = info.get("http_headers") or {}
+    last_err: Exception | None = None
+    for fmt_obj in _sorted_audio_formats(info, prefer_m4a=prefer_m4a, quality=quality, pref_format=pref_format)[:6]:
+        ext = (fmt_obj.get("ext") or "m4a").lower()
+        hdrs = fmt_obj.get("http_headers") or base_headers
+        out_path = out_dir / f"{stem}.{ext}"
+        for cand_url in _googlevideo_candidate_urls(fmt_obj["url"]):
+            try:
+                _download_with_range_chunks(cand_url, hdrs, out_path)
+                if out_path.is_file() and out_path.stat().st_size > 0:
+                    return out_path, None
+            except (httpx.ConnectTimeout, httpx.ConnectError) as exc:
+                mark_stream_host_dead(cand_url)
+                last_err = exc
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code >= 500:
+                    mark_stream_host_dead(cand_url)
+                last_err = exc
+            except Exception as exc:
+                last_err = exc
+            out_path.unlink(missing_ok=True)
+    return None, last_err
+
+
+def download_audio_source(
+    dl_url: str,
+    out_dir: Path,
+    stem: str = "audio",
+    fmt_selector: str = "bestaudio[protocol^=http][ext=m4a]/bestaudio[protocol^=http]/bestaudio/best",
+    quality: str = "auto",
+    pref_format: str = "auto",
+) -> tuple[Path, dict[str, Any]]:
+    """Extract & download audio with EJS solving, quality/format tiering, and CDN failover."""
+    with yt_dlp.YoutubeDL(ytdlp_opts()) as ydl:
+        info = ydl.extract_info(dl_url, download=False)
+
+    prefer_m4a = ("ext=m4a" in fmt_selector) if pref_format == "auto" else (pref_format == "m4a")
+    direct_fmts = _sorted_audio_formats(info, prefer_m4a=prefer_m4a, quality=quality, pref_format=pref_format)
+    if direct_fmts:
+        dl_file, last_err = _try_download_direct_formats(
+            info, out_dir, stem, prefer_m4a, quality=quality, pref_format=pref_format
+        )
+        if dl_file is not None:
+            return dl_file, info
+        if "youtube.com" in dl_url or "youtu.be" in dl_url:
+            alt_opts = ytdlp_opts(
+                {"extractor_args": {"youtube": {"player_client": ["tv_simply", "visionos", "web_safari"]}}}
+            )
+            with yt_dlp.YoutubeDL(alt_opts) as ydl:
+                alt_info = ydl.extract_info(dl_url, download=False)
+            if _sorted_audio_formats(alt_info, prefer_m4a=prefer_m4a, quality=quality, pref_format=pref_format):
+                dl_file, alt_err = _try_download_direct_formats(
+                    alt_info, out_dir, stem, prefer_m4a, quality=quality, pref_format=pref_format
+                )
+                if dl_file is not None:
+                    return dl_file, alt_info
+                last_err = alt_err or last_err
+        raise RuntimeError(f"Direct CDN download failed across fallback nodes ({type(last_err).__name__}: {last_err})")
+
+    # For HLS-only sources (e.g. SoundCloud), select bitrate-matched HLS format id cleanly without requiring ffmpeg
+    hls_ranked = _sorted_hls_formats(info, quality=quality, pref_format=pref_format)
+    chosen_fmt = str(hls_ranked[0]["format_id"]) if hls_ranked and hls_ranked[0].get("format_id") else fmt_selector
+    with yt_dlp.YoutubeDL(
+        ytdlp_opts({"format": chosen_fmt, "outtmpl": str(out_dir / f"{stem}.%(ext)s")})
+    ) as ydl:
+        info = ydl.extract_info(dl_url, download=True)
+    files = [p for p in out_dir.glob(f"{stem}.*") if p.is_file()]
+    if not files:
+        raise RuntimeError("yt-dlp finished without producing an audio file.")
+    return files[0], info
 
 
 def download_track_job(
@@ -622,11 +1233,25 @@ def download_track_job(
     match_query: str = "",
     track_id: str = "",
 ) -> dict[str, Any]:
-    """Download, convert, tag, fetch synced lyrics, and save any track for VLC."""
+    """Download, convert (when ffmpeg present), tag, fetch synced lyrics, and save any track offline."""
     settings = config.load_settings()
-    fmt = settings["audio_format"]
-    quality = settings["audio_quality"]
-    loudnorm = bool(settings.get("loudnorm_export", False))
+    sync_pb = bool(settings.get("sync_download_quality", True))
+    pb_fmt = str(settings.get("playback_format") or "auto").strip().lower()
+    pb_q = str(settings.get("playback_quality") or "auto").strip().lower()
+
+    fmt = str(settings.get("audio_format") or "m4a").strip().lower()
+    if sync_pb and pb_fmt in {"m4a", "opus", "mp3"}:
+        fmt = pb_fmt
+    if fmt == "auto":
+        fmt = "m4a"
+
+    quality = str(settings.get("audio_quality") or "256k").strip().lower()
+    if sync_pb and pb_q in {"low", "medium", "high", "128k", "192k", "256k", "320k"}:
+        quality = pb_q
+
+    loudnorm = bool(settings.get("loudnorm_export", False)) or (
+        bool(os.environ.get("YTM_ANDROID")) and bool(settings.get("normalize_playback", False))
+    )
     base_dir = Path(settings["download_dir"])
 
     if playlist_name:
@@ -666,25 +1291,39 @@ def download_track_job(
 
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
-            ydl_fmt = "bestaudio[ext=m4a]/bestaudio/best" if fmt == "m4a" else "bestaudio/best"
-            ydl_opts = {
-                "quiet": True,
-                "no_warnings": True,
-                "format": ydl_fmt,
-                "outtmpl": str(td_path / "%(id)s.%(ext)s"),
-            }
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(dl_url, download=True)
-                actual_dur = float(duration_sec or info.get("duration") or 0)
-                if not thumbnail_url:
-                    thumbnail_url = info.get("thumbnail") or ""
-                if not album:
-                    album = info.get("album") or playlist_name
-
-            downloaded_files = [p for p in td_path.iterdir() if p.is_file()]
-            if not downloaded_files:
-                raise RuntimeError("yt-dlp finished without producing an audio file.")
-            src_file = downloaded_files[0]
+            ydl_fmt = (
+                "bestaudio[protocol^=http][ext=m4a]/bestaudio[protocol^=http]/bestaudio/best"
+                if fmt == "m4a"
+                else "bestaudio[protocol^=http]/bestaudio/best"
+            )
+            try:
+                src_file, info = download_audio_source(
+                    dl_url,
+                    td_path,
+                    stem=dl_video_id or "track",
+                    fmt_selector=ydl_fmt,
+                    quality=quality,
+                    pref_format=fmt,
+                )
+            except Exception:
+                if source_kind in {"sp", "am"} and not video_id:
+                    q = match_query or f"{artist} - {title}"
+                    sc_matched = resolve_spotify_match(q, duration_sec, skip_ytm=True)
+                    src_file, info = download_audio_source(
+                        sc_matched["source_url"],
+                        td_path,
+                        stem="sc_track",
+                        fmt_selector=ydl_fmt,
+                        quality=quality,
+                        pref_format=fmt,
+                    )
+                else:
+                    raise
+            actual_dur = float(duration_sec or info.get("duration") or 0)
+            if not thumbnail_url:
+                thumbnail_url = info.get("thumbnail") or ""
+            if not album:
+                album = info.get("album") or playlist_name
 
             db.upsert_job(
                 {
@@ -695,11 +1334,12 @@ def download_track_job(
                     "artist": artist,
                     "status": "tagging",
                     "progress": 70.0,
-                    "message": "Converting & fetching synced lyrics...",
+                    "message": "Tagging & fetching synced lyrics...",
                 }
             )
 
-            _transcode_or_remux(src_file, out_path, fmt, quality, loudnorm=loudnorm)
+            out_path = _transcode_or_remux(src_file, out_path, fmt, quality, loudnorm=loudnorm)
+            actual_fmt = out_path.suffix.lstrip(".").lower() or fmt
 
         cover_bytes = _fetch_bytes(thumbnail_url)
         effective_tid = track_id or (f"ytm:{dl_video_id}" if dl_video_id else f"{source_kind}:{hashlib.sha1(dl_url.encode()).hexdigest()[:14]}")
@@ -738,9 +1378,12 @@ def download_track_job(
             "thumbnail_url": thumbnail_url,
             "local_path": str(out_path),
             "lrc_path": str(lrc_path) if lrc_path else "",
-            "format": fmt,
+            "format": actual_fmt,
             "source": source_kind or "ytm",
         }
+        _publish_android_public_file(out_path, playlist_name or artist)
+        if lrc_path and Path(lrc_path).is_file():
+            _publish_android_public_file(Path(lrc_path), playlist_name or artist)
         db.upsert_track(track_rec)
         db.upsert_job(
             {
@@ -826,8 +1469,20 @@ def scan_local_library() -> list[dict[str, Any]]:
     return db.list_local_tracks()
 
 
+def _publish_android_public_file(local_path: Path, subfolder: str = "") -> None:
+    """When running inside Android APK, publish exported audio/lrc/m3u8 into public Music/YTM_Library for AIMP."""
+    if not os.environ.get("YTM_ANDROID"):
+        return
+    try:
+        from com.local.ytmplayer import MediaExportHelper
+        sub = _sanitize_fs(subfolder) if subfolder else ""
+        MediaExportHelper.publishToPublicMusic(str(local_path), sub)
+    except Exception:
+        pass
+
+
 def write_playlist_m3u8(playlist_name: str, tracks: list[dict[str, Any]]) -> Path:
-    """Write a UTF-8 .m3u8 playlist file for VLC referencing exported or existing local tracks."""
+    """Write a UTF-8 .m3u8 playlist file for any external player (AIMP, VLC, Poweramp, etc.)."""
     settings = config.load_settings()
     base_dir = Path(settings["download_dir"])
     safe_name = _sanitize_fs(playlist_name)
@@ -852,6 +1507,7 @@ def write_playlist_m3u8(playlist_name: str, tracks: list[dict[str, Any]]) -> Pat
         lines.append(ref)
 
     m3u_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _publish_android_public_file(m3u_path, playlist_name)
     return m3u_path
 
 

@@ -9,7 +9,9 @@ import subprocess
 import threading
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
+import httpx
 import yt_dlp
 from spotify_scraper import SpotifyClient
 
@@ -19,9 +21,146 @@ _INFO_CACHE: dict[str, dict[str, Any]] = {}
 _CACHE_LOCK = threading.Lock()
 _JSONL_LOCK = threading.Lock()
 
+_MUSIC_BIO_RE = re.compile(
+    r"\b(band|musician|singer|songwriter|composer|producer|rapper|dj|duo|trio|"
+    r"quartet|group|album|albums|discography|recorded|industrial|metal|punk|"
+    r"electronic|rock|pop|hip hop|jazz|synth|ambient|experimental|gothic|neofolk)\b",
+    re.I,
+)
+
 
 def _clean_text(text: str | None) -> str:
     return (text or "").strip()
+
+
+def _fetch_wikipedia_artist_fallback(artist: str) -> tuple[str, str]:
+    """Fetch verified musician/band summary + photo from Wikipedia REST API."""
+    clean = (artist or "").strip()
+    if not clean or clean.lower() == "unknown artist":
+        return "", ""
+    # Strip trailing "- Topic" on YouTube auto channels
+    clean_base = re.sub(r"\s*-\s*Topic$", "", clean, flags=re.I).strip()
+    candidates = [
+        f"{clean_base} (band)",
+        f"{clean_base} (musician)",
+        f"{clean_base} (group)",
+        f"{clean_base} (duo)",
+        f"{clean_base} (composer)",
+        f"{clean_base} (rapper)",
+        f"{clean_base} (singer)",
+        clean_base,
+    ]
+    seen: set[str] = set()
+    try:
+        with httpx.Client(timeout=7.0, follow_redirects=True, headers={"User-Agent": "YTM-Local/1.0"}) as client:
+            for title in candidates:
+                if title in seen:
+                    continue
+                seen.add(title)
+                try:
+                    r = client.get(f"https://en.wikipedia.org/api/rest_v1/page/summary/{quote(title.replace(' ', '_'))}")
+                    if r.status_code != 200:
+                        continue
+                    data = r.json()
+                    if data.get("type") == "disambiguation":
+                        continue
+                    extract = _clean_text(data.get("extract"))
+                    if extract and _MUSIC_BIO_RE.search(extract):
+                        thumb = str((data.get("thumbnail") or {}).get("source") or "")
+                        return extract, thumb
+                except Exception:
+                    continue
+
+            # Search fallback for artists whose article title differs slightly
+            rs = client.get(
+                "https://en.wikipedia.org/w/api.php",
+                params={"action": "query", "list": "search", "srsearch": f"{clean_base} band musician", "format": "json", "srlimit": 4},
+            )
+            if rs.status_code == 200:
+                for item in (rs.json().get("query") or {}).get("search") or []:
+                    t = str(item.get("title") or "")
+                    if clean_base.lower() not in t.lower():
+                        continue
+                    try:
+                        r = client.get(f"https://en.wikipedia.org/api/rest_v1/page/summary/{quote(t.replace(' ', '_'))}")
+                        if r.status_code != 200:
+                            continue
+                        data = r.json()
+                        extract = _clean_text(data.get("extract"))
+                        if extract and _MUSIC_BIO_RE.search(extract):
+                            thumb = str((data.get("thumbnail") or {}).get("source") or "")
+                            return extract, thumb
+                    except Exception:
+                        continue
+    except Exception:
+        pass
+    return "", ""
+
+
+def _enrich_artist_bio_fallback(artist: str, artist_info: dict[str, Any]) -> None:
+    """Populate missing artist bio/photo across Spotify -> Wikipedia -> Apple Music."""
+    clean = re.sub(r"\s*-\s*Topic$", "", (artist or "").strip(), flags=re.I).strip()
+    if not clean or clean.lower() == "unknown artist":
+        return
+
+    # 1. Wikipedia (instant & comprehensive for established bands like Coil, Tragedy, etc.)
+    if not artist_info.get("bio"):
+        w_bio, w_photo = _fetch_wikipedia_artist_fallback(clean)
+        if w_bio:
+            artist_info["bio"] = w_bio
+            if not artist_info.get("photo_url") and w_photo:
+                artist_info["photo_url"] = w_photo
+            sub = artist_info.get("subtitle") or ""
+            artist_info["subtitle"] = f"{sub} • Wikipedia".strip(" •") if sub else "Wikipedia"
+
+    # 2. Spotify Artist biography fallback (great for indie/darkwave/electronic acts not on Wikipedia)
+    if not artist_info.get("bio") or not artist_info.get("photo_url"):
+        sc_client = None
+        try:
+            sc_client = SpotifyClient()
+            sr = sc_client.search(clean, types=("artist",), limit=4)
+            best = None
+            for cand in sr.artists or []:
+                cname = (getattr(cand, "name", "") or "").strip().lower()
+                if cname == clean.lower():
+                    best = cand
+                    break
+            if best is None and sr.artists:
+                best = sr.artists[0]
+            if best is not None:
+                a_url = getattr(best, "url", None) or (f"https://open.spotify.com/artist/{best.id}" if getattr(best, "id", "") else "")
+                if a_url:
+                    s_art = sc_client.get_artist(a_url)
+                    s_bio = _clean_text(getattr(s_art, "biography", ""))
+                    if s_bio and not artist_info.get("bio"):
+                        artist_info["bio"] = s_bio
+                        sub = artist_info.get("subtitle") or ""
+                        artist_info["subtitle"] = f"{sub} • Spotify".strip(" •") if sub else "Spotify"
+                    if not artist_info.get("photo_url"):
+                        imgs = getattr(s_art, "images", None)
+                        if imgs:
+                            artist_info["photo_url"] = max(imgs, key=lambda x: int(getattr(x, "width", 0) or 0)).url
+        except Exception:
+            pass
+        finally:
+            if sc_client is not None:
+                try:
+                    sc_client.close()
+                except Exception:
+                    pass
+
+    # 3. Apple Music artist notes fallback
+    if not artist_info.get("bio") or not artist_info.get("photo_url"):
+        try:
+            art_am, _ = apple_music_service.get_apple_track_and_artist_info(artist=clean)
+            if art_am.get("bio") and not artist_info.get("bio"):
+                artist_info["bio"] = _clean_text(art_am["bio"])
+                sub = artist_info.get("subtitle") or ""
+                artist_info["subtitle"] = f"{sub} • Apple Music".strip(" •") if sub else "Apple Music"
+            if art_am.get("photo_url") and not artist_info.get("photo_url"):
+                artist_info["photo_url"] = art_am["photo_url"]
+        except Exception:
+            pass
 
 
 def fetch_track_and_artist_info(
@@ -90,14 +229,15 @@ def fetch_track_and_artist_info(
                 except Exception:
                     pass
             if not artist_info["bio"] and artist and artist != "Unknown Artist":
-                found = ytm_service.search_ytm(artist, filter_type="artists", limit=1)
+                found = ytm_service.search_ytm(artist, filter_type="artists", limit=5)
                 if found:
-                    art = ytm.get_artist(found[0]["id"])
+                    pick = next((x for x in found if (x.get("artist") or x.get("name") or "").strip().lower() == artist.strip().lower()), found[0])
+                    art = ytm.get_artist(pick["id"])
                     artist_info["name"] = art.get("name") or artist_info["name"]
                     artist_info["bio"] = _clean_text(art.get("description"))
-                    artist_info["subtitle"] = art.get("subscribers") or ""
+                    artist_info["subtitle"] = artist_info["subtitle"] or art.get("subscribers") or ""
                     thumbs = art.get("thumbnails") or []
-                    if thumbs:
+                    if thumbs and not artist_info["photo_url"]:
                         artist_info["photo_url"] = max(thumbs, key=lambda x: int(x.get("width") or 0)).get("url", "")
 
         elif kind == "sp":
@@ -151,14 +291,35 @@ def fetch_track_and_artist_info(
             for k in ("album", "cover_url", "release_year"):
                 if trk_am.get(k):
                     track_info[k] = trk_am[k]
+
+        elif kind == "bc" and source_url:
+            bm = sources_service.get_bandcamp_page_meta(source_url)
+            if bm.get("description") and not track_info["description"]:
+                track_info["description"] = _clean_text(bm["description"])
+            if bm.get("year") and not track_info["release_year"]:
+                track_info["release_year"] = bm["year"]
+            if bm.get("tags") and not track_info["tags"]:
+                track_info["tags"] = ", ".join(bm["tags"][:12])
+            if bm.get("artist_url"):
+                b_art = sources_service.get_bandcamp_artist(bm["artist_url"])
+                if b_art.get("description"):
+                    artist_info["bio"] = _clean_text(b_art["description"])
+                if b_art.get("thumbnail_url"):
+                    artist_info["photo_url"] = b_art["thumbnail_url"]
+                if b_art.get("subscribers"):
+                    artist_info["subtitle"] = b_art["subscribers"]
     except Exception:
         pass
+
+    # Cross-source artist bio/photo enrichment when YTM/SC/YT/Local left bio or photo empty (e.g. Coil)
+    if not artist_info.get("bio") or not artist_info.get("photo_url"):
+        _enrich_artist_bio_fallback(artist_info.get("name") or artist, artist_info)
 
     # 2. Track / Album description via yt-dlp when source_url / video_id exists
     target_url = source_url or (f"https://music.youtube.com/watch?v={video_id}" if video_id else "")
     if target_url and kind in {"ytm", "yt", "sc", "bc"}:
         try:
-            with yt_dlp.YoutubeDL({"quiet": True, "no_warnings": True}) as ydl:
+            with yt_dlp.YoutubeDL(ytm_service.ytdlp_opts()) as ydl:
                 info = ydl.extract_info(target_url, download=False)
             if not track_info["description"]:
                 track_info["description"] = _clean_text(info.get("description"))
@@ -189,6 +350,169 @@ def fetch_track_and_artist_info(
         with _CACHE_LOCK:
             _INFO_CACHE[cache_key] = payload
     return payload
+
+
+_ARTIST_RESOLVE_CACHE: dict[str, dict[str, str]] = {}
+
+
+def resolve_artist_profile(
+    artist: str = "",
+    source_kind: str = "",
+    source_url: str = "",
+    video_id: str = "",
+    artist_id: str = "",
+) -> dict[str, str]:
+    """Resolve any track/collection artist reference across YTM, Apple Music, Spotify, SoundCloud, or Bandcamp."""
+    clean_art = (artist or "").strip()
+    sk = (source_kind or "ytm").strip().lower()
+    if sk in {"local", "yt", ""}:
+        sk = "ytm"
+
+    cache_k = f"{sk}|{artist_id}|{source_url}|{video_id}|{clean_art}"
+    with _CACHE_LOCK:
+        if cache_k in _ARTIST_RESOLVE_CACHE:
+            return _ARTIST_RESOLVE_CACHE[cache_k]
+
+    if artist_id:
+        res = {"id": artist_id, "source": sk, "name": clean_art or artist_id}
+        with _CACHE_LOCK:
+            _ARTIST_RESOLVE_CACHE[cache_k] = res
+        return res
+
+    # 1. Bandcamp URL -> subdomain /music
+    if sk == "bc" or "bandcamp.com" in (source_url or "").lower():
+        if source_url and "bandcamp.com" in source_url.lower():
+            import urllib.parse
+            p = urllib.parse.urlparse(source_url)
+            if p.netloc and "bandcamp.com" in p.netloc and not p.netloc.lower().startswith("bandcamp.com"):
+                res = {"id": f"{p.scheme or 'https'}://{p.netloc}/music", "source": "bc", "name": clean_art or p.netloc.split(".")[0]}
+                with _CACHE_LOCK:
+                    _ARTIST_RESOLVE_CACHE[cache_k] = res
+                return res
+        if clean_art and clean_art.lower() != "unknown artist":
+            try:
+                bc_hits = sources_service.search_bandcamp(clean_art, filter_type="artists", limit=5)
+                if bc_hits:
+                    pick = next((x for x in bc_hits if (x.get("name") or "").strip().lower() == clean_art.lower()), bc_hits[0])
+                    res = {"id": pick["id"], "source": "bc", "name": pick.get("name") or clean_art}
+                    with _CACHE_LOCK:
+                        _ARTIST_RESOLVE_CACHE[cache_k] = res
+                    return res
+            except Exception:
+                pass
+
+    # 2. SoundCloud URL -> user profile root
+    if sk == "sc" or "soundcloud.com" in (source_url or "").lower():
+        if source_url and "soundcloud.com" in source_url.lower():
+            import urllib.parse
+            p = urllib.parse.urlparse(source_url)
+            segs = [s for s in (p.path or "").split("/") if s]
+            reserved = {"discover", "search", "sets", "you", "stream", "feed", "charts", "upload", "pro"}
+            if segs and segs[0].lower() not in reserved:
+                res = {"id": f"https://soundcloud.com/{segs[0]}", "source": "sc", "name": clean_art or segs[0]}
+                with _CACHE_LOCK:
+                    _ARTIST_RESOLVE_CACHE[cache_k] = res
+                return res
+        if clean_art and clean_art.lower() != "unknown artist":
+            try:
+                sc_hits = sources_service.search_soundcloud(clean_art, limit=3)
+                for h in sc_hits:
+                    su = h.get("source_url") or ""
+                    if "soundcloud.com/" in su:
+                        import urllib.parse
+                        segs = [s for s in urllib.parse.urlparse(su).path.split("/") if s]
+                        if segs and segs[0].lower() not in {"discover", "search", "sets", "you"}:
+                            res = {"id": f"https://soundcloud.com/{segs[0]}", "source": "sc", "name": clean_art}
+                            with _CACHE_LOCK:
+                                _ARTIST_RESOLVE_CACHE[cache_k] = res
+                            return res
+            except Exception:
+                pass
+
+    # 3. Spotify
+    if sk == "sp" or "open.spotify.com" in (source_url or "").lower():
+        sc_client = None
+        try:
+            sc_client = SpotifyClient()
+            if source_url and "/track/" in source_url:
+                st = sc_client.get_track(source_url)
+                if getattr(st, "artists", None):
+                    a0 = st.artists[0]
+                    aurl = getattr(a0, "url", None) or (f"https://open.spotify.com/artist/{a0.id}" if getattr(a0, "id", "") else "")
+                    if aurl:
+                        res = {"id": aurl, "source": "sp", "name": getattr(a0, "name", "") or clean_art}
+                        with _CACHE_LOCK:
+                            _ARTIST_RESOLVE_CACHE[cache_k] = res
+                        return res
+            if clean_art and clean_art.lower() != "unknown artist":
+                sr = sc_client.search(clean_art, types=("artist",), limit=5)
+                cands = list(sr.artists or ())
+                if cands:
+                    pick = next((x for x in cands if (getattr(x, "name", "") or "").strip().lower() == clean_art.lower()), cands[0])
+                    aurl = getattr(pick, "url", None) or f"https://open.spotify.com/artist/{pick.id}"
+                    res = {"id": aurl, "source": "sp", "name": getattr(pick, "name", "") or clean_art}
+                    with _CACHE_LOCK:
+                        _ARTIST_RESOLVE_CACHE[cache_k] = res
+                    return res
+        except Exception:
+            pass
+        finally:
+            if sc_client is not None:
+                try:
+                    sc_client.close()
+                except Exception:
+                    pass
+
+    # 4. Apple Music
+    if sk == "am" or "music.apple.com" in (source_url or "").lower():
+        if clean_art and clean_art.lower() != "unknown artist":
+            try:
+                am_hits = apple_music_service.search_apple_music(clean_art, filter_type="artists", limit=5)
+                if am_hits:
+                    pick = next((x for x in am_hits if (x.get("name") or "").strip().lower() == clean_art.lower()), am_hits[0])
+                    res = {"id": pick["id"], "source": "am", "name": pick.get("name") or clean_art}
+                    with _CACHE_LOCK:
+                        _ARTIST_RESOLVE_CACHE[cache_k] = res
+                    return res
+            except Exception:
+                pass
+
+    # 5. YTM (watch playlist artist browseId or YTM artist search — also universal fallback)
+    ytm = ytm_service.get_ytm_client()
+    if video_id:
+        try:
+            wp = ytm.get_watch_playlist(video_id, limit=1)
+            tracks_wp = wp.get("tracks") or []
+            if tracks_wp and tracks_wp[0].get("artists"):
+                a0 = tracks_wp[0]["artists"][0]
+                if a0.get("id"):
+                    res = {"id": a0["id"], "source": "ytm", "name": a0.get("name") or clean_art}
+                    with _CACHE_LOCK:
+                        _ARTIST_RESOLVE_CACHE[cache_k] = res
+                    return res
+        except Exception:
+            pass
+
+    cand_names = [clean_art]
+    primary_split = re.split(r"\s*(?:,|feat\.?|ft\.?|&|/|×)\s*", clean_art, maxsplit=1, flags=re.I)[0].strip()
+    if primary_split and primary_split.lower() != clean_art.lower():
+        cand_names.append(primary_split)
+
+    for qname in cand_names:
+        if not qname or qname.lower() == "unknown artist":
+            continue
+        try:
+            found = ytm_service.search_ytm(qname, filter_type="artists", limit=5)
+            if found:
+                pick = next((x for x in found if (x.get("name") or "").strip().lower() == qname.lower()), found[0])
+                res = {"id": pick["id"], "source": "ytm", "name": pick.get("name") or qname}
+                with _CACHE_LOCK:
+                    _ARTIST_RESOLVE_CACHE[cache_k] = res
+                return res
+        except Exception:
+            continue
+
+    raise ValueError(f"Could not find an artist profile for '{clean_art or source_url}'.")
 
 
 def _dataset_jsonl_path(output_dir: Path) -> Path:

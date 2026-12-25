@@ -1,0 +1,9 @@
+.gradle/
+.kotlin/
+build/
+app/build/
+app/src/main/python/app/
+app/src/main/python/static/
+local.properties
+Launch_Android_Emulator.command
+*.iml

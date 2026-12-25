@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>YTM Local — Multi-Source Player, VLC Sync &amp; EQ</title>
-  <link rel="stylesheet" href="/static/style.css" />
+  <title>YTM Local — Multi-Source Audio &amp; Offline Studio</title>
+  <link rel="stylesheet" href="/static/style.css?v=20261225" />
 </head>
 <body>
   <div class="app-shell">
@@ -14,7 +14,7 @@
         <div class="brand-dot"></div>
         <div>
           <div class="brand-title">YTM Local</div>
-          <div class="brand-sub">Multi-Source &middot; VLC &middot; EQ</div>
+          <div class="brand-sub">Multi-Source &middot; Offline &middot; DSP</div>
         </div>
       </div>
 
@@ -22,6 +22,7 @@
         <button class="nav-btn active" data-view="search">Search</button>
         <button class="nav-btn" data-view="playlist">Playlist / URL</button>
         <button class="nav-btn" data-view="saved">Mixed Playlists</button>
+        <button class="nav-btn" data-view="favorites">Favorites / Followed</button>
         <button class="nav-btn" data-view="ytm-lib">My YTM Library</button>
         <button class="nav-btn" data-view="apple-lib">My Apple Music</button>
         <button class="nav-btn" data-view="local">Local VLC Library</button>
@@ -40,6 +41,13 @@
 
     <!-- Main Content -->
     <main class="main-pane">
+      <div class="main-topbar">
+        <button id="nav-back-btn" class="btn small nav-hist-btn" title="Back (&larr;)" disabled>&larr;</button>
+        <button id="nav-fwd-btn" class="btn small nav-hist-btn" title="Forward (&rarr;)" disabled>&rarr;</button>
+        <span id="nav-crumb" class="small muted" style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">Search</span>
+        <button id="mob-player-toggle" class="btn small accent mob-only" type="button">Player / Studio</button>
+      </div>
+
       <!-- Search View -->
       <section id="view-search" class="view active">
         <div class="view-header">
@@ -47,16 +55,17 @@
           <form id="search-form" class="search-bar">
             <select id="search-source" title="Search Source">
               <option value="ytm">YouTube Music</option>
+              <option value="all">All Sources (Aggregated)</option>
               <option value="soundcloud">SoundCloud</option>
               <option value="spotify">Spotify (Match)</option>
               <option value="apple_music">Apple Music (Match)</option>
               <option value="youtube">YouTube</option>
-              <option value="bandcamp">Bandcamp (URL / Artist)</option>
+              <option value="bandcamp">Bandcamp (Search / URL)</option>
             </select>
-            <input id="search-input" type="search" placeholder="Search songs, artists, albums, or paste any URL..." autocomplete="off" />
+            <input id="search-input" type="search" placeholder="Search songs, artists, albums, labels, or paste any URL..." autocomplete="off" />
             <select id="search-filter" title="Filter">
               <option value="songs">Songs</option>
-              <option value="artists">Artists</option>
+              <option value="artists">Artists / Labels</option>
               <option value="albums">Albums</option>
               <option value="playlists">Playlists</option>
               <option value="videos">Videos</option>
@@ -65,7 +74,7 @@
           </form>
         </div>
         <div id="search-results" class="track-list empty-hint">
-          Search across YouTube Music, SoundCloud, Spotify, Apple Music (auto-matched to clean audio), YouTube, or paste any Bandcamp / SoundCloud / Spotify / Apple Music / YTM link directly.
+          Search individually or across All Sources (YTM, Apple Music, Spotify, SoundCloud, Bandcamp), or paste any link directly.
         </div>
       </section>
 
@@ -87,12 +96,33 @@
               <input id="pl-input" type="text" placeholder="Apple Music / Spotify / Bandcamp / SoundCloud / YTM URL or ID" />
               <button type="submit" class="btn primary">Load</button>
             </form>
-            <button id="pl-sync-all" class="btn accent hidden">Sync All to VLC Folder</button>
+            <button id="pl-follow-btn" class="btn hidden">+ Follow Profile</button>
+            <button id="pl-share-btn" class="btn hidden">Share</button>
+            <button id="pl-sync-all" class="btn accent hidden">Sync All to Library Folder</button>
             <button id="pl-play-all" class="btn hidden">Play All</button>
           </div>
         </div>
         <div id="pl-collections" class="track-list"></div>
         <div id="pl-tracks" class="track-list empty-hint">No URL or playlist loaded yet.</div>
+      </section>
+
+      <!-- Multi-Platform Favorites / Followed Profiles View -->
+      <section id="view-favorites" class="view">
+        <div class="view-header">
+          <div>
+            <h1>Favorites &amp; Followed Profiles</h1>
+            <div class="muted">Follow labels, bands, podcasts &amp; channels across YTM, Apple Music, Spotify, SoundCloud, and Bandcamp.</div>
+          </div>
+          <div class="row-gap" id="fav-filter-bar">
+            <button class="btn small active" data-fav-src="all">All</button>
+            <button class="btn small" data-fav-src="ytm">YTM</button>
+            <button class="btn small" data-fav-src="am">Apple</button>
+            <button class="btn small" data-fav-src="sp">Spotify</button>
+            <button class="btn small" data-fav-src="sc">SoundCloud</button>
+            <button class="btn small" data-fav-src="bc">Bandcamp</button>
+          </div>
+        </div>
+        <div id="fav-list" class="track-list"></div>
       </section>
 
       <!-- My YTM Library View -->
@@ -141,12 +171,12 @@
         <div id="apple-lib-content" class="track-list"></div>
       </section>
 
-      <!-- Local VLC Library View -->
+      <!-- Local Library View -->
       <section id="view-local" class="view">
         <div class="view-header">
           <div>
-            <h1>Local VLC Library</h1>
-            <div id="local-subtitle" class="muted">Local audio files ready for VLC + timed .lrc sidecars.</div>
+            <h1 id="local-heading">Local Library</h1>
+            <div id="local-subtitle" class="muted">Offline audio tracks + synced .lrc sidecars (AIMP / VLC / player-agnostic).</div>
           </div>
           <div class="row-gap">
             <input id="local-filter" type="search" placeholder="Filter local tracks..." />
@@ -161,8 +191,8 @@
       <section id="view-downloads" class="view">
         <div class="view-header">
           <div>
-            <h1>Downloads &amp; VLC Exporter</h1>
-            <div class="muted">Converts audio, embeds cover art &amp; tags, and writes .lrc sidecar files.</div>
+            <h1 id="dl-heading">Downloads &amp; Offline Exporter</h1>
+            <div id="dl-subtitle" class="muted">Saves audio, embeds cover art &amp; tags, and writes .lrc sidecar files + .m3u8 playlists.</div>
           </div>
           <button id="dl-refresh-btn" class="btn">Refresh</button>
         </div>
@@ -192,7 +222,7 @@
           </div>
           <div class="row-gap">
             <button id="q-save-pl-btn" class="btn primary">Save as Mixed Playlist</button>
-            <button id="q-sync-vlc-btn" class="btn accent">Sync Queue to VLC</button>
+            <button id="q-sync-vlc-btn" class="btn accent">Export Playlist (.m3u8)</button>
             <button id="q-clear-btn" class="btn">Clear Queue</button>
           </div>
         </div>
@@ -208,10 +238,10 @@
           <form id="settings-form" class="card">
             <h2>Export &amp; Library Settings</h2>
             <label>
-              <span>Download Folder (VLC library root)</span>
+              <span>Offline Library Folder (AIMP / VLC / Music)</span>
               <input id="set-download-dir" type="text" required />
             </label>
-            <label>
+            <label id="desktop-only-settings">
               <span>Dataset / Clips Folder (for .jsonl &amp; .txt notes)</span>
               <input id="set-dataset-dir" type="text" required />
             </label>
@@ -221,7 +251,31 @@
             </label>
             <div class="two-col">
               <label>
-                <span>VLC Output Format</span>
+                <span>Playback Quality (Blackout / Data Saver)</span>
+                <select id="set-pb-quality">
+                  <option value="auto">Auto (Best Available)</option>
+                  <option value="high">High (256–320 kbps)</option>
+                  <option value="medium">Medium (~128 kbps)</option>
+                  <option value="low">Data Saver (≤64 kbps)</option>
+                </select>
+              </label>
+              <label>
+                <span>Playback Stream Format</span>
+                <select id="set-pb-format">
+                  <option value="auto">Auto (Native)</option>
+                  <option value="m4a">M4A (AAC)</option>
+                  <option value="opus">OPUS / WebM</option>
+                  <option value="mp3">MP3</option>
+                </select>
+              </label>
+            </div>
+            <label class="checkbox-row">
+              <input id="set-sync-dl" type="checkbox" checked />
+              <span>Use same Quality &amp; Format for Offline Downloads</span>
+            </label>
+            <div class="two-col">
+              <label>
+                <span>Offline Download Format</span>
                 <select id="set-format">
                   <option value="m4a">M4A (AAC)</option>
                   <option value="mp3">MP3 (ID3v2.3 + SYLT)</option>
@@ -230,18 +284,21 @@
                 </select>
               </label>
               <label>
-                <span>Audio Bitrate</span>
+                <span>Offline Download Quality / Bitrate</span>
                 <select id="set-quality">
+                  <option value="low">Data Saver (~64 kbps)</option>
+                  <option value="medium">Medium (~128 kbps)</option>
                   <option value="128k">128 kbps</option>
                   <option value="192k">192 kbps</option>
                   <option value="256k">256 kbps</option>
                   <option value="320k">320 kbps</option>
+                  <option value="high">High (Best / 256k+)</option>
                 </select>
               </label>
             </div>
             <label class="checkbox-row">
               <input id="set-lrc" type="checkbox" />
-              <span>Write adjacent <code>.lrc</code> sidecar file for VLC</span>
+              <span>Write adjacent <code>.lrc</code> sidecar file (AIMP / VLC)</span>
             </label>
             <label class="checkbox-row">
               <input id="set-embed-lyr" type="checkbox" />
@@ -249,7 +306,7 @@
             </label>
             <label class="checkbox-row">
               <input id="set-loudnorm" type="checkbox" />
-              <span>Normalize loudness (<code>-14 LUFS</code>) when exporting for VLC</span>
+              <span>Normalize loudness (<code>-14 LUFS</code>) when exporting offline</span>
             </label>
             <button type="submit" class="btn primary">Save Settings</button>
             <div id="settings-msg" class="muted"></div>
@@ -287,6 +344,24 @@
             </div>
             <div id="apple-auth-msg" class="muted"></div>
           </div>
+
+          <div class="card">
+            <h2>Discovery APIs (Optional): Discogs &amp; Last.fm</h2>
+            <p class="muted">
+              Without keys, YTM, Apple Music, Spotify, Last.fm tags/similar, Bandcamp &amp; DDG web discovery work automatically.
+              Adding a free <strong>Discogs Personal Token</strong> unlocks full Discogs artist members, tracklists, catalog numbers &amp; label info.
+            </p>
+            <label>
+              <span>Discogs Personal Access Token (optional)</span>
+              <input id="set-discogs-token" type="password" placeholder="Discogs Developer Token" autocomplete="off" />
+            </label>
+            <label>
+              <span>Last.fm API Key (optional)</span>
+              <input id="set-lastfm-key" type="password" placeholder="Last.fm 32-char API key" autocomplete="off" />
+            </label>
+            <button id="disc-keys-save-btn" type="button" class="btn primary">Save API Keys</button>
+            <div id="disc-keys-msg" class="muted"></div>
+          </div>
         </div>
       </section>
     </main>
@@ -313,15 +388,23 @@
       <div class="tabs tabs-sub">
         <button class="tab-btn" data-ltab="artist">Artist Info</button>
         <button class="tab-btn" data-ltab="track">Track / Dataset</button>
+        <button class="tab-btn" data-ltab="discover">Discover</button>
         <button class="tab-btn" data-ltab="transcribe">Transcribe</button>
       </div>
 
-      <!-- Synced Lyrics Display -->
+      <!-- Genius Annotated Lyrics + Synced LRC Display -->
       <div id="ltab-view" class="ltab active">
+        <div class="lyr-mode-bar">
+          <div class="row-gap">
+            <button id="lyr-mode-genius" class="btn small active" type="button">Genius / Annotated</button>
+            <button id="lyr-mode-synced" class="btn small" type="button">Synced (LRC)</button>
+          </div>
+          <a id="lyr-ext-link" class="small muted hidden" target="_blank" rel="noopener">Source &nearr;</a>
+        </div>
         <div id="lyr-scroll" class="lyr-scroll">
           <div class="empty-hint">No track playing.</div>
         </div>
-        <div class="nudge-bar">
+        <div id="lyr-nudge-bar" class="nudge-bar hidden">
           <span class="small muted">Offset: <strong id="offset-val">0.0s</strong></span>
           <div class="row-gap">
             <button class="btn small nudge-btn" data-delta="-500">-0.5s</button>
@@ -352,33 +435,119 @@
         </div>
       </div>
 
-      <!-- Live Web Audio EQ, Glue Compressor & Limiter Studio -->
+      <!-- Live Web Audio EQ, Mobile Output/DSP & FX Studio -->
       <div id="ltab-fx" class="ltab">
-        <canvas id="fx-spectrum" class="fx-spectrum" width="330" height="64"></canvas>
+        <div id="mobile-dsp-box" class="fx-box">
+          <div class="row-gap space-between">
+            <strong class="small">Playback Hardware, DSP &amp; Stream Quality</strong>
+            <span id="fx-stream-cap-note" class="pill">-</span>
+          </div>
+          <div id="fx-device-row" class="fx-row">
+            <div class="row-gap space-between">
+              <span>Output Device (Bluetooth / Speaker / Wired)</span>
+              <div class="row-gap">
+                <button id="fx-device-refresh" type="button" class="btn small">Scan</button>
+                <button id="fx-bt-settings-btn" type="button" class="btn small">BT Settings</button>
+              </div>
+            </div>
+            <select id="fx-device-select" class="small">
+              <option value="0">System Default Output</option>
+            </select>
+          </div>
+          <label class="checkbox-row small">
+            <input id="fx-normalize" type="checkbox" />
+            <span>Normalize Loudness (hardware level boost)</span>
+          </label>
+          <label class="fx-row">
+            <span>Crossfade Between Tracks (<strong id="fx-crossfade-val">Off</strong>)</span>
+            <input id="fx-crossfade" type="range" min="0" max="10" step="1" value="0" />
+          </label>
+          <div class="two-col">
+            <label class="fx-row">
+              <span>Stream Quality</span>
+              <select id="fx-pb-quality" class="small">
+                <option value="auto">Auto (Best)</option>
+                <option value="high">High (256–320k)</option>
+                <option value="medium">Medium (~128k)</option>
+                <option value="low">Data Saver (≤64k)</option>
+              </select>
+            </label>
+            <label class="fx-row">
+              <span>Format</span>
+              <select id="fx-pb-format" class="small">
+                <option value="auto">Auto (Native)</option>
+                <option value="m4a">M4A (AAC)</option>
+                <option value="opus">OPUS</option>
+                <option value="mp3">MP3</option>
+              </select>
+            </label>
+          </div>
+          <div id="fx-quality-hint" class="small muted">YTM &amp; SoundCloud switch bitrates; Bandcamp streams single fixed quality. Synced to offline downloads when enabled in Settings.</div>
+        </div>
+
+        <div id="desktop-eq-box" class="fx-controls">
+        <canvas id="fx-spectrum" class="fx-spectrum" width="330" height="60"></canvas>
+        <canvas id="fx-eq-curve" class="fx-eq-curve" width="330" height="44"></canvas>
 
         <div class="row-gap space-between">
           <label class="checkbox-row small">
             <input id="fx-eq-on" type="checkbox" checked />
-            <span>10-Band EQ</span>
+            <span>16-Band EQ</span>
           </label>
-          <button id="fx-smooth-btn" class="btn small" title="Proportional bell adjustment across neighboring bands">Mode: Per-Band</button>
+          <div class="row-gap">
+            <button id="fx-smooth-btn" type="button" class="btn small" title="Proportional bell adjustment across neighboring bands">Mode: Per-Band</button>
+            <button id="fx-flat-btn" type="button" class="btn small" title="Reset all 16 EQ bands and preamp to 0 dB">Flat</button>
+          </div>
         </div>
 
         <div class="row-gap">
-          <select id="fx-preset" class="small" style="flex:1">
-            <optgroup label="Built-in Presets">
-              <option value="flat">Flat</option>
+          <select id="fx-preset" class="small" style="flex:1; min-width:0">
+            <optgroup label="Genres &amp; Listening">
+              <option value="flat">Flat (Studio Reference)</option>
               <option value="cinema">Hans Zimmer / Cinema</option>
               <option value="bass">Bass Boost</option>
+              <option value="sub_bass">Sub-Bass Headphone</option>
               <option value="vocal">Vocal Clarity</option>
-              <option value="electronic">Electronic</option>
+              <option value="electronic">Electronic / Industrial</option>
+              <option value="post_punk">Post-Punk / Shoegaze</option>
+              <option value="metal">Metal / Tight Punch</option>
+              <option value="classical">Classical / Orchestral</option>
+              <option value="podcast">Podcast / Speech</option>
               <option value="night">Late Night</option>
+            </optgroup>
+            <optgroup label="Headphone / IEM Targets">
+              <option value="pixel_buds_pro_2">Google Pixel Buds Pro 2 (Rtings B&amp;K)</option>
+              <option value="pixel_buds_pro_2_dhrme">Google Pixel Buds Pro 2 (DHRME)</option>
+              <option value="airpods_4_anc">Apple AirPods 4 (ANC on • Rtings)</option>
+              <option value="harman_oe">Harman Over-Ear 2018</option>
+              <option value="harman_iem">Harman IEM Target</option>
+              <option value="crinacle_neutral">Crinacle Neutral IEM</option>
+              <option value="v_shape">V-Shape Fun</option>
+              <option value="warm_tube">Warm / Dark Tube</option>
+              <option value="bright_detail">Bright / Studio Detail</option>
+              <option value="harsh_tame">IEM Harshness Tame (3k–8k)</option>
               <option value="custom">Custom</option>
             </optgroup>
-            <optgroup id="fx-custom-group" label="Saved Slots"></optgroup>
+            <optgroup id="fx-custom-group" label="Saved / Imported Slots"></optgroup>
           </select>
-          <button id="fx-save-preset" class="btn small primary">Save</button>
-          <button id="fx-del-preset" class="btn small danger hidden">Del</button>
+          <button id="fx-save-preset" type="button" class="btn small primary">Save</button>
+          <button id="fx-del-preset" type="button" class="btn small danger hidden">Del</button>
+        </div>
+
+        <div class="row-gap" style="flex-wrap:wrap">
+          <input id="fx-import-file" type="file" accept=".txt,.csv,.json,.apo,text/plain,application/json" class="hidden" />
+          <button id="fx-import-btn" type="button" class="btn small" title="Import EqualizerAPO, AutoEq, Wavelet .txt/.csv or JSON preset">Upload Preset</button>
+          <button id="fx-export-btn" type="button" class="btn small" title="Export current 16-band curve as EqualizerAPO .txt">Export .txt</button>
+          <button id="fx-autoeq-toggle" type="button" class="btn small accent" title="Browse &amp; apply 5,000+ open-source AutoEq headphone profiles">AutoEq Models</button>
+        </div>
+
+        <div id="fx-autoeq-panel" class="fx-box hidden">
+          <form id="fx-autoeq-form" class="row-gap">
+            <input id="fx-autoeq-q" type="search" enterkeyhint="search" class="small" style="flex:1; min-width:0" placeholder="Model (Pixel Buds Pro 2, AirPods 4, HD 600...)" autocomplete="off" />
+            <button id="fx-autoeq-search-btn" type="submit" class="btn small primary">Find</button>
+          </form>
+          <div id="fx-autoeq-status" class="small muted">Search open-source AutoEq (Oratory1990 / Crinacle / Rtings) &amp; one-tap fit to 16 bands.</div>
+          <div id="fx-autoeq-results" class="autoeq-list"></div>
         </div>
 
         <div id="fx-eq-bands" class="eq-grid"></div>
@@ -386,7 +555,7 @@
         <div class="fx-controls">
           <label class="fx-row">
             <span>Preamp (<strong id="fx-preamp-val">0 dB</strong>)</span>
-            <input id="fx-preamp" type="range" min="-6" max="6" step="0.5" value="0" />
+            <input id="fx-preamp" type="range" min="-12" max="12" step="0.5" value="0" />
           </label>
           <label class="fx-row">
             <span>Balance (<strong id="fx-pan-val">Center</strong>)</span>
@@ -459,6 +628,7 @@
             <span id="fx-sleep-status" class="small muted"></span>
           </div>
         </div>
+        </div>
       </div>
 
       <!-- Artist Info Tab -->
@@ -468,10 +638,30 @@
         </div>
       </div>
 
-      <!-- Track / Release Info + Dataset Notes + Audio Cutter -->
+      <!-- Track / Release Info + Chapter Timings Splitter + Dataset Notes -->
       <div id="ltab-track" class="ltab">
         <div id="track-info-body" class="info-card">
           <div class="empty-hint">Play a track to view release details.</div>
+        </div>
+
+        <div id="timings-box" class="fx-box hidden">
+          <div class="row-gap space-between">
+            <strong class="small">Tracklist / Timings &amp; Album Splitter</strong>
+            <span id="timings-source" class="pill">-</span>
+          </div>
+          <div id="timings-list" class="timing-list"></div>
+          <label class="fx-row">
+            <span>Tracklist / CUE Text (auto-detected or paste <code>00:00 Artist - Title</code>)</span>
+            <textarea id="split-tracklist" rows="4" placeholder="00:00 Track 01&#10;05:59 Track 02&#10;..."></textarea>
+          </label>
+          <div class="row-gap space-between">
+            <label class="checkbox-row small">
+              <input id="split-snap" type="checkbox" checked />
+              <span>Snap silence gaps</span>
+            </label>
+            <button id="split-export-btn" type="button" class="btn small accent">Split &amp; Save Tracks</button>
+          </div>
+          <div id="split-status" class="small muted"></div>
         </div>
 
         <div id="dataset-box" class="fx-box hidden">
@@ -529,6 +719,23 @@
             </div>
             <div id="ds-status" class="small muted"></div>
           </div>
+        </div>
+      </div>
+
+      <!-- Discover / Radio / Discogs / Tags / Web Search Tab -->
+      <div id="ltab-discover" class="ltab">
+        <div class="disc-sec">
+          <div class="disc-sec-title">Web Mini-Search (DDG)</div>
+          <form id="disc-web-form" class="row-gap">
+            <input id="disc-web-input" type="search" list="disc-web-datalist" placeholder="Search release, tabs, vinyl, tour..." style="flex:1;min-width:0" />
+            <datalist id="disc-web-datalist"></datalist>
+            <button type="submit" class="btn small primary">Go</button>
+          </form>
+          <div id="disc-web-chips" class="chip-row"></div>
+          <div id="disc-web-results" class="mini-list"></div>
+        </div>
+        <div id="discover-body" class="mini-list">
+          <div class="empty-hint">Play a track to explore Discogs, tags, Song DNA, similar artists, shows &amp; playlists.</div>
         </div>
       </div>
 
@@ -615,6 +822,11 @@
 
   <!-- Bottom Persistent Player -->
   <footer class="player-bar">
+    <div id="mob-player-head" class="mob-player-head mob-only">
+      <button id="mob-player-collapse" class="btn small" type="button">&darr; Minimize</button>
+      <span id="np-qual-pill" class="pill">-</span>
+      <button id="np-device-btn-top" class="btn small" type="button">Audio Output</button>
+    </div>
     <div class="now-playing">
       <img id="np-art" class="np-art" src="" alt="" />
       <div class="np-text">
@@ -622,13 +834,18 @@
         <div id="np-artist" class="np-artist muted">Select a track to play</div>
       </div>
       <span id="np-mode-badge" class="pill hidden">STREAM</span>
+      <button id="mob-expand-btn" class="btn small mob-only" type="button" title="Expand Player">&uarr;</button>
     </div>
 
     <div class="player-center">
+      <div id="waveform-wrap" class="waveform-wrap" title="Click or drag to seek">
+        <canvas id="waveform-canvas" class="waveform-canvas" width="560" height="26"></canvas>
+      </div>
       <div class="transport">
         <button id="btn-shuffle" class="icon-btn" title="Shuffle">Shuf</button>
         <button id="btn-prev" class="icon-btn" title="Previous">&laquo;</button>
         <button id="btn-play" class="play-btn" title="Play / Pause">&#9654;</button>
+        <button id="btn-stop" class="stop-btn" title="Stop">&#9632;</button>
         <button id="btn-next" class="icon-btn" title="Next">&raquo;</button>
         <button id="btn-repeat" class="icon-btn" title="Repeat">Rep</button>
       </div>
@@ -640,8 +857,17 @@
     </div>
 
     <div class="player-right">
-      <button id="np-fx-btn" class="btn small accent" title="Open Audio EQ & FX">EQ</button>
-      <button id="np-dl-btn" class="btn small hidden">Save for VLC</button>
+      <select id="radio-mode" class="small" title="Autoplay / Similar Radio" style="max-width:118px">
+        <option value="off">Radio: Off</option>
+        <option value="artist_more">Radio: Artist</option>
+        <option value="similar_1_9">Radio: 1:9 Sim</option>
+        <option value="release_radio">Radio: Watch</option>
+      </select>
+      <button id="btn-radio-seed" class="btn small" title="Queue Radio tracks now">+Radio</button>
+      <button id="np-device-btn" class="btn small" title="Playback Output Device">BT / Out</button>
+      <button id="np-share-btn" class="btn small" title="Share Current Track">Share</button>
+      <button id="np-fx-btn" class="btn small accent" title="Open Audio EQ & FX">FX</button>
+      <button id="np-dl-btn" class="btn small hidden">Save Offline</button>
       <label class="vol-wrap">
         <span class="small muted">Vol</span>
         <input id="vol-bar" type="range" min="0" max="1" step="0.02" value="0.9" />
@@ -650,6 +876,36 @@
 
     <audio id="audio-el" preload="metadata" crossorigin="anonymous"></audio>
   </footer>
+
+  <!-- Mobile Bottom Navigation Bar + Library Menu -->
+  <nav id="mob-bottom-nav" class="mob-bottom-nav mob-only">
+    <button class="mob-nav-btn active" data-mob-action="view:search" type="button">Search</button>
+    <button class="mob-nav-btn" data-mob-action="drawer:library" type="button">Library</button>
+    <button class="mob-nav-btn" data-mob-action="view:local" type="button">Local</button>
+    <button class="mob-nav-btn" data-mob-action="tab:fx" type="button">FX / Out</button>
+    <button class="mob-nav-btn" data-mob-action="view:settings" type="button">Settings</button>
+  </nav>
+
+  <div id="mob-lib-drawer" class="modal hidden">
+    <div class="modal-card">
+      <div class="row-gap space-between">
+        <strong>Library &amp; Sources</strong>
+        <button id="mob-lib-close" class="btn small" type="button">Close</button>
+      </div>
+      <div class="mob-drawer-grid">
+        <button class="btn" data-drawer-view="favorites" type="button">Favorites / Followed</button>
+        <button class="btn" data-drawer-view="saved" type="button">Mixed Playlists</button>
+        <button class="btn" data-drawer-view="playlist" type="button">Paste URL / Link</button>
+        <button class="btn" data-drawer-view="ytm-lib" type="button">My YTM Library</button>
+        <button class="btn" data-drawer-view="apple-lib" type="button">My Apple Music</button>
+        <button class="btn" data-drawer-view="queue" type="button">Queue</button>
+        <button class="btn" data-drawer-view="downloads" type="button">Downloads</button>
+        <button class="btn" data-drawer-view="local" type="button">Local Music (AIMP)</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-msg" class="toast-msg hidden"></div>
 
   <!-- Quick Add-to-Mixed-Playlist Modal -->
   <div id="pl-modal" class="modal hidden">
@@ -666,6 +922,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=20261225"></script>
 </body>
 </html>

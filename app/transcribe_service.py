@@ -18,8 +18,14 @@ from typing import Any
 
 import httpx
 import yt_dlp
-from huggingface_hub import HfApi, hf_hub_url, scan_cache_dir
-from huggingface_hub.constants import HF_HUB_CACHE
+try:
+    from huggingface_hub import HfApi, hf_hub_url, scan_cache_dir
+    from huggingface_hub.constants import HF_HUB_CACHE
+except ImportError:  # Optional on mobile/Android builds
+    HfApi = None  # type: ignore[assignment]
+    hf_hub_url = None  # type: ignore[assignment]
+    scan_cache_dir = None  # type: ignore[assignment]
+    HF_HUB_CACHE = ""
 
 from . import config, db, ytm_service
 
@@ -1123,19 +1129,24 @@ def transcribe_audio(
                 dl_url = f"https://music.youtube.com/watch?v={dl_vid}" if dl_vid else matched["source_url"]
             if not dl_url:
                 raise ValueError("No local audio file or stream URL provided for transcription.")
-            with yt_dlp.YoutubeDL(
-                {
-                    "quiet": True,
-                    "no_warnings": True,
-                    "format": "bestaudio/best",
-                    "outtmpl": str(td_path / "src.%(ext)s"),
-                }
-            ) as ydl:
-                ydl.extract_info(dl_url, download=True)
-            files = [p for p in td_path.glob("src.*") if p.is_file()]
-            if not files:
-                raise RuntimeError("Could not download audio stream for transcription.")
-            audio_src = files[0]
+            try:
+                audio_src, _ = ytm_service.download_audio_source(
+                    dl_url,
+                    td_path,
+                    stem="src",
+                    fmt_selector="bestaudio[protocol^=http]/bestaudio/best",
+                )
+            except Exception:
+                if source_kind in {"sp", "am"} and not video_id and match_query:
+                    sc_matched = ytm_service.resolve_spotify_match(match_query, duration_sec, skip_ytm=True)
+                    audio_src, _ = ytm_service.download_audio_source(
+                        sc_matched["source_url"],
+                        td_path,
+                        stem="src",
+                        fmt_selector="bestaudio/best",
+                    )
+                else:
+                    raise
 
         if engine == "mlx_audio":
             mlx_py = _find_mlx_python()
